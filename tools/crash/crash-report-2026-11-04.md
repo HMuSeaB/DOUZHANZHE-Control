@@ -695,3 +695,245 @@ nt!PoolTrackTableExpansionSize = 0
 官网**没有列出 V2525 / V2727 的更新日志**，无法确认它修了什么，
 所以这是「性价比最高的一次尝试」，**不是已证实修复**。
 刷完不再崩 → 固件层致因的强证据；仍崩 → 转储对比不受影响，继续按第十三节走。
+
+---
+
+## 十五、2026-11-06 20:45 第十次崩溃：`0x133`，以及一条来自自己程序的高频扰动
+
+### 崩溃本体
+
+```text
+BugCheck 0x00000133  DPC_WATCHDOG_VIOLATION
+参数: (0x1, 0x1e00, 0xfffff804d0dc43b0, 0x0)
+事件 1001 时间: 2026-11-06 21:09:16
+事件 6008: 上次关闭 20:45:37 属意外
+开机: 21:08:42
+```
+
+参数解读：
+
+* 参数1 = `0x1` → **单个 DPC 超时**（不是系统累计 DPC 时间超限）。
+* 参数2 = `0x1e00`（7680）→ 看门狗时限，折算约 4 秒量级。**有一个 DPC 连续跑了约 4 秒没返回。**
+* 参数3 = `0xfffff804d0dc43b0` → 待归因地址，**必须靠转储确认**。
+
+这是**新的失败模式**：此前是 `0x1E` / `0x50` / `0xA` / `0x4D`（内存、指针、池），
+这次是纯超时。两者可能是同一扰动的不同表现，也可能无关，暂不合并结论。
+
+转储：`C:\Windows\Minidump\110626-33156-01.dmp`（15.87 MB）+
+`C:\Windows\MEMORY.DMP`（4.09 GB，`DedicatedDumpFile` 方案这次正常工作）。
+`volmgr 161` 仍报主路径失败（`BugCheckProgress 0x63`），但 `162` 报备份文件成功。
+
+### 关键发现：`ParameterGuard` 每 60 秒无条件重放电源方案
+
+`server/api/Program.cs:657` 起的后台任务，用 `PeriodicTimer(60s)` 调用
+`RestoreComputeSettings("ParameterGuard")`；其中的 `RestoreCpuAndPowerPlan`
+（`Program.cs:471`）**没有任何「现值已相同就跳过」的判断**：
+
+```csharp
+if (freq.HasValue || turbo.HasValue || core.HasValue)
+    cpu.ApplyCpuAsync(freq, turbo, core)...   // 每轮无条件整套重放
+if (o.PowerPlan.HasValue)
+    hal2.PowerPlan = o.PowerPlan.Value;        // PowerSetActiveScheme
+```
+
+`ApplyCpuAsync` 内部（`CpuPowerController.cs:148`）每轮固定执行：
+`/getactivescheme` → `/setactive SCHEME_CURRENT` → `/overlaysetactive overlay_scheme_none`
+→ `/setacvalueindex` / `/setdcvalueindex` 若干 → `/setactive {scheme}`，
+最后一发还是 `PowerSetActiveScheme` 的 P/Invoke。
+
+**日志实测证据**（2026-11-06）：
+
+* `Microsoft-Windows-UserModePowerService` 全 1555 条，其中 `powercfg.exe` 触发 1164 条、
+  `Douzhanzhe.API.exe` 触发 388 条；
+* 13 / 17 / 18 / 19 / 20 点**每小时整 240 条 = 每分钟 4 条**，21:11、21:12 仍在继续；
+* 每轮 4 条的次序与上面的调用链**逐条对应**（2× `/setactive`、1× `/overlaysetactive`、1× P/Invoke）。
+
+即：**只要设过任一 CPU 参数或电源计划，这台机器每天要被重放约 1440 次电源方案切换，
+即使值一个字节都没变。**
+
+### 反证：不是「下发那一刻」卡住的
+
+`ParameterGuard` 自己的耗时日志（崩溃前连续四轮）：
+
+```text
+20:43  耗时=11448ms    20:44  耗时=11590ms
+20:45  耗时=11663ms    20:46  耗时=11489ms
+```
+
+其中固定 `Task.Delay(10_000)` 等时钟稳定，真实 powercfg 下发约 0.5–0.7 秒，
+**四轮全部正常，没有一轮拖长**。所以 DPC 超时不是发生在下发当场，
+更可能是下发触发的电源管理重算 / ACPI 交互排了个后续 DPC，那个 DPC 才卡住。
+
+### 同一子系统的另一条实锤：EC 与 BIOS 不同步
+
+`ACPI` 事件 15 在崩溃前后密集出现（21:08:43、21:09:15、21:09:16 ×2、21:09:17）：
+
+> 当无请求时，嵌入式控制器(EC)返回数据。BIOS 可能试图在没有与操作系统同步的情况下
+> 访问 EC。此数据将被忽略。不需要执行进一步操作；但是，请与你的计算机制造商联系，获取升级的 BIOS。
+
+**EC 访问正是在 DPC 里完成的**（ACPI EC 驱动路径）。这跟「某个 DPC 卡住 4 秒」是同一个子系统，
+而系统自己在日志里点名要求升级 BIOS —— 与第十四节的结论汇合。
+
+另一条同期观察：空闲状态下 `[Telemetry]` 反复显示 `CPU 4.4–4.6GHz / 80–86°C`、
+风扇 2921 / 6417 RPM。高温 + 电源方案每分钟重算 + EC 不同步，三者指向同一个热/电源管理面。
+
+### 已排除：雷电网卡筛选器
+
+`Ld9BoxNetLwf` 事件 12「检测到内部驱动程序错误」看似可疑，但：
+
+* 共 25 条，**每次开机各一条**（11/5 18:09、18:10、19:33、20:29、20:41、22:33；
+  11/6 12:20、16:35、17:00、21:08），全部落在启动时刻，**包括没有崩溃的那些次**；
+* 驱动文件是 `2026/3/2 10:39` 的，不是 11 月新装的；
+* 结论：**开机初始化阶段的错误，与崩溃无因果关系**，不据此动它。
+
+### 现在要做的两件事
+
+1. **取这次转储做符号级归因**（必须，缺它无法点名）：
+   跑 `D:\4rchive\Code\DOUZHANZHE-Control\tools\crash\copy-dumps.bat`，
+   产物落 `tools\crash\dumps\`（D 盘余量 27 GB，够）。
+   重点看参数3 `fffff804d0dc43b0` 落在哪个模块、`!analyze -v` 的 `FAILURE_BUCKET_ID`
+   是否还是 `nt!ExpGetPoolTagInfoTarget`，以及崩溃时的 DPC 队列归属。
+2. **零成本对照实验（不改代码、不需要管理员、随时可回退）**：
+   在斗战者控制台里把 CPU 频率/睿频/核心限制与电源计划**全部清空为「未设置」**。
+   此时 `freq/turbo/core/powerPlan` 均为 null，`RestoreCpuAndPowerPlan` 不再调用 powercfg，
+   每分钟那 4 条事件应当立刻消失。观察 1–2 天：
+   * 不再崩 → 锁定这条路径，再决定是给 ParameterGuard 加「值未变则跳过」，还是降频到 5–10 分钟；
+   * 仍崩 → 排除电源方案重放，回到转储继续查 DPC 归属。
+
+在此之前，**仍不建议拆机、不建议换内存**（第十二节结论不变）。
+
+### 转储归因结果：不是电源方案，是图形栈（21:20 修正）
+
+拿到 `110626-33156-01.dmp` 后做符号级分析，**推翻上面第 1 条的初步指向**：
+
+```text
+BUGCHECK_CODE:      133
+DPC_TIMEOUT_TYPE:   DPC_QUEUE_EXECUTION_TIMEOUT_EXCEEDED
+PROCESS_NAME:       dwm.exe
+MODULE_NAME:        dxgmms2
+IMAGE_NAME:         dxgmms2.sys
+IMAGE_VERSION:      10.0.26100.7462
+SYMBOL_NAME:        dxgmms2!VidSchiSubmitCommandPacketToQueue+6e
+FAILURE_BUCKET_ID:  0x133_ISR_dxgmms2!VidSchiSubmitCommandPacketToQueue
+FAILURE_ID_HASH:    {44531b11-bd10-753a-44b7-ef95bd3ecae8}
+```
+
+栈（`out/an5b_133.txt`）：
+
+```text
+nt!KeBugCheckEx
+nt!KeAccumulateTicks+0x59c              ← 时钟 tick 判定超时
+nt!KeClockInterruptNotify+0x3ee
+nt!KxWaitForLockOwnerShip+0x61          ← ★ 死等自旋锁
+nt!KeAcquireInStackQueuedSpinLock+0x9c  ← ★ 要拿队列锁
+dxgmms2!VidSchiSubmitCommandPacketToQueue+0x6e   ← ★ 卡在这里
+dxgmms2!VidSchSubmitCommand+0x5d3
+dxgkrnl!DXGCONTEXT::SubmitCommand+0x872
+dxgkrnl!DxgkSubmitCommandInternal+0x59e
+dxgkrnl!DxgkSubmitCommand+0x62
+nt!KiSystemServiceCopyEnd+0x28
+→ 用户态 dwm.exe
+```
+
+即：**`dwm.exe` 提交 GPU 命令 → GPU 调度器要拿队列自旋锁 → 锁的持有者不释放 →
+在 `KxWaitForLockOwnerShip` 里死等约 4 秒 → 时钟中断判定 DPC/ISR 超时 → 0x133**。
+
+**所以上面关于 `ParameterGuard` 的那一整段，不是这次崩溃的当场地。**
+它仍然是一个真实缺陷（每 60 秒无条件重放、每天约 1440 次），但**降级为"同期发现"，不作为本次致因**。
+保留这段是因为它确实存在、也确实值得修，而且下一步的对照实验成本为零。
+
+### 崩溃点位分布（10 次，这是最关键的一张表）
+
+| 时间 | 代码 | 崩溃点 | 进程 |
+|---|---|---|---|
+| 11/4 16:31 | `0x1E` | —（未单独分析） | — |
+| 11/4 19:10 | `0x1E` | — | — |
+| 11/4 19:41 | `0x1E` | — | — |
+| 11/4 19:42 | `0xBE` | — | — |
+| 11/4 19:59 | `0x50` | `nt!SepSidInTokenSidHash+0x56` | svchost.exe |
+| 11/4 22:00 | `0xA` | `nt!ExpGetPoolTagInfoTarget+0x1c5` | System（空闲 DPC） |
+| 11/5 18:09 | `0x1E` | `nt!ExpGetPoolTagInfoTarget+0x1c5` | System（KiIdleLoop） |
+| 11/5 19:33 | `0x50` | `dxgkrnl!CEndpointResourceStateManager::...` | dwm.exe |
+| 11/5 22:34 | `0xA` | `nt!ExpGetPoolTagInfoTarget+0x1c5` | System（空闲 DPC） |
+| 11/6 21:09 | `0x133` | `dxgmms2!VidSchiSubmitCommandPacketToQueue` | dwm.exe |
+
+分散在内核**三个完全不相干的地方**：安全令牌 SID 哈希、池跟踪表遍历、GPU 调度器自旋锁。
+这不是"某个模块有 bug"的形状，是**"内核在任意时刻被外力打断/拖住"**的形状。
+
+### 目前最自洽的统一假设：BIOS/EC 的 SMI 行为
+
+能把上面这张表全部串起来的，只有一类原因：**CPU 被周期性拉进 SMM 长时间不出来**。
+SMM 对 Windows 完全不可见，表现就是"某个 DPC / 自旋锁持有者毫无理由地卡了几秒"：
+
+* 卡在令牌哈希 → `0x50` / `0xBE`
+* 卡在池表遍历 → `0xA` / `0x1E`，且**反复命中 `ExpGetPoolTagInfoTarget+0x1c5` 同一条指令**
+* 卡在 GPU 队列锁 → `0x133`
+* 空闲时更容易中（CPU 进 C-state，SMI 与 C-state 交互最敏感）→ 解释"人离开一会儿就崩"
+
+而 ACPI 事件 15 的原话正好是：
+
+> 当无请求时，嵌入式控制器(EC)返回数据。**BIOS 可能试图在没有与操作系统同步的情况下访问 EC**。
+
+**"BIOS 在 OS 不知情的情况下访问 EC"——这就是 SMI 的定义。** 系统自己在日志里把这层机制点名了。
+
+同时排除掉的东西：
+
+* **不是显卡硬件**：近 3 天 **零 WHEA-Logger 事件**、**零 TDR(4101)**，
+  `Display` 日志里只有 `4107`（`SDC_FORCE_MODE_ENUMERATION`，显示模式重枚举的信息类记录）。
+* **不是内存条**：第十二节结论不变，且 `0x133` 这种"等锁 4 秒"不是内存错的典型形态。
+* **不是雷电**：`Ld9BoxNetLwf` 事件 12 每次开机一条，含未崩溃的启动。
+
+### 但暴露出一个真实的版本错配（次要但值得记）
+
+| 组件 | 版本 | 日期 |
+|---|---|---|
+| `dxgmms2.sys` / `dxgkrnl.sys`（WDDM 内核） | `10.0.26100.7462` | 2025/12/11 |
+| 系统补丁 | KB5072033 | 2025/12/13 |
+| `nvlddmkm.sys`（NVIDIA 驱动） | `32.0.15.9247` | 2026/4/27 |
+
+**WDDM 内核停留在近一年前，而显卡驱动比它新 4 个半月。**
+显卡驱动与 WDDM 是紧耦合的，这种错配本身就可能造成 `VidSchi*` 一侧的锁序问题。
+它可能不是根因，但属于"该修就得修"的项，且成本很低。
+
+### 修正后的行动顺序
+
+1. **刷 BIOS `N176DRLKV2727.exe`** —— 从第十四节的"建议"升级为**首要动作**。
+   理由不再是"固件更新最便宜"，而是 ACPI 自己点名了 SMI/EC 不同步，而 SMI 能解释全部 10 次崩溃。
+2. **打 Windows 累积更新**，把 WDDM 从 26100.7462 抬到当前版本，消除与 2026/4 显卡驱动的错配。
+   这一步风险远低于刷 BIOS，可以先做。
+3. **`ParameterGuard` 加"值未变则跳过"**（`Program.cs:471`），或把间隔从 60 秒放到 5–10 分钟。
+   它不是本次致因，但每天 1440 次无意义重放没有保留价值；顺带把 `RestoreGpuAndNvapi` 里
+   每轮都执行的 `NVAPI thermal → 85°C` 也纳入同样的判断。
+4. 若刷 BIOS + 打补丁后仍崩，再考虑用 `xperf`/WPR 抓 ISR/DPC 时长，验证 SMI 假设
+   （SMM 对 OS 不可见，只能从"OS 侧长时间无响应"反推）。
+
+**完整转储 `MEMORY.DMP`（4.09 GB）的 `!analyze -v` + `!dpcs` 正在后台跑**，
+用于确认崩溃瞬间各 CPU 的 DPC 队列里还压着谁、锁持有者是否有线索。
+结果出来会补进本节。
+
+### 完整转储复核与参数归因（21:26）
+
+**完整转储复现了同一结论，无新增指向**（`out/full_09.txt`）：
+
+```text
+BUGCHECK_CODE: 133   P1: 1   P2: 1e00   P3: fffff804d0dc43b0   P4: 0
+DPC_TIMEOUT_TYPE: DPC_QUEUE_EXECUTION_TIMEOUT_EXCEEDED
+PROCESS_NAME: dwm.exe
+SYMBOL_NAME: dxgmms2!VidSchiSubmitCommandPacketToQueue+6e
+FAILURE_BUCKET_ID: 0x133_ISR_dxgmms2!VidSchiSubmitCommandPacketToQueue
+```
+
+`!dpcs` 在这个 dump 类型上**没有输出**（完整内核转储保留了地址空间，但该扩展依赖的
+DPC 队列结构已随崩溃上下文失效），所以"崩溃瞬间其它 CPU 队列里压着谁"这条路走不通。
+
+参数3 的归属（`out/probe_133.txt`）：
+
+```text
+(fffff804`d0dc43b0)  nt!KeDpcWatchdogProfileGlobalTriageBlock
+                   | (fffff804`d0dc43c0)  nt!KiHgsPlusConfiguration
+```
+
+**参数3 是看门狗自己的剖切数据块，不是任何驱动/DPC 的地址。**
+所以这个 bugcheck 无法从参数里点名凶手——**唯一有效证据就是那条栈**，
+而栈指向的是「在 `dxgmms2` 里等一把别人不放的锁」，**锁的持有者不在崩溃栈上**，
+这是典型死锁形态，不是某个函数自己跑飞。

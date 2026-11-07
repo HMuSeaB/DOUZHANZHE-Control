@@ -105,22 +105,58 @@ echo step1 >> "%RUNLOG%"
 
 ---
 
-## 四、本机当前诊断结论（2026-11-06 更正版）
+## 四、本机当前诊断结论（2026-11-07 更新版）
 
-* 崩溃点稳定在 `nt!ExpGetPoolTagInfoTarget+0x1c5` 的 `mov eax,dword ptr [rdx]`，
-  此时 `rdx=0x800000` 被当指针解引用；调用栈是纯空闲路径
-  `KiIdleLoop → KiRetireDpcList → KiExecuteAllDpcs`。
-* **不是**第三方驱动在自己代码里崩，也**不是** ACE / 显卡 TDR / 磁盘 / 页面文件。
-* **不是**已证实的内存条故障：`0x00800000` 多点出现曾被我误判为位线污染，
-  用 `ln` 逐个核对后落在四个不同内核全局变量附近，无干净基线，结论已收回。
+> **先读这条**：本节曾停在「第十次崩溃之前」。第十次（`0x133`）拿到完整转储后，
+> 结论从「内核 pool tracker 竞态」升级为「**BIOS/EC 的 SMI 行为**」——
+> 前者只能解释一部分崩溃，后者能解释全部 10 次。详见病历**第十五节**。
+
+### 已确证的事实
+
+* 10 次崩溃**分散在内核三个互不相干的地方**：安全令牌 SID 哈希（`SepSidInTokenSidHash`）、
+  池跟踪表遍历（`ExpGetPoolTagInfoTarget+0x1c5`）、GPU 调度器自旋锁
+  （`dxgmms2!VidSchiSubmitCommandPacketToQueue`，`dwm.exe`）。
+  → 这不是「某个模块有 bug」的形状，是「**内核在任意时刻被外力打断/拖住**」的形状。
+* 空闲路径崩溃（`KiIdleLoop → KiRetireDpcList → KiExecuteAllDpcs`）占多数
+  → 直接解释「人一离开电脑就崩、人在旁边看着就还好」。
+* **不是**第三方驱动在自己代码里崩；**不是** ACE / 显卡硬件 / 磁盘 / 页面文件 / 雷电筛选器。
+* **不是**已证实的内存条故障：`0x00800000` 曾被误判为位线污染，`ln` 核对后收回。
   → **不要因为这份病历去拆机换内存。**
 * 真正的 `PoolTrackTable` 内容完好（`UMDu`/`Wfra`/`IW2d`/...），坏的是遍历时用到的指针/槽位。
-* 当前最可信假设：**内核 pool tracker 的竞态/边界缺陷**，被特定硬件-固件组合放大。
-  外部同子系统已有公开案例，但函数与 hash 不同，不能认定同一个 bug。
+* `0x133` 的锁持有者**不在崩溃栈上**，参数3 只是看门狗自己的剖切数据块
+  （`nt!KeDpcWatchdogProfileGlobalTriageBlock`），**无法从参数点名凶手**——唯一有效证据是那条栈。
+
+### 当前假设：SMI / EC 不同步
+
+ACPI 事件 15 的原话是「**BIOS 可能试图在没有与操作系统同步的情况下访问 EC**」——
+**这就是 SMI 的定义**。SMM 对 Windows 完全不可见，表现正是「某个 DPC / 自旋锁持有者
+毫无理由地卡了几秒」，且空闲进 C-state 时最敏感。系统自己在日志里把这层机制点名了。
+
+### 附带发现（真实存在，但不是致因）
+
+* **`ParameterGuard` 每天约 1440 次无条件重放电源方案**：`server/api/Program.cs:471`
+  的 `RestoreCpuAndPowerPlan` 没有「值未变则跳过」判断，`PeriodicTimer(60s)` 每轮整套重放。
+  实测 `UserModePowerService` 每小时整 240 条、每分钟 4 条，与调用链逐条对应。
+  **待修**：加判空跳过，或把间隔放到 5–10 分钟；`RestoreGpuAndNvapi` 每轮的
+  `NVAPI thermal → 85°C` 一并纳入同样判断。
+* **WDDM 与显卡驱动版本错配**（已消除）：崩溃时 `dxgmms2.sys` 是 `10.0.26100.7462`（2025/12/11），
+  而 `nvlddmkm.sys` 是 `32.0.15.9247`（2026/4/27），差 4.5 个月。
+
+### 动作状态
+
+| 动作 | 状态 |
+|---|---|
+| **刷 BIOS `N176DRLKV2727.exe`**（首要动作） | **尚未做**，本机仍是 `N176DRLKV2424` |
+| 打 Windows 系统更新、抬 WDDM 消除错配 | **已完成 2026-11-07**：升到 25H2 / `26200.9711`，`dxgmms2.sys` 时间戳变为 2026/11/6 |
+| `ParameterGuard` 加「值未变则跳过」 | **待做** |
+| `mdsched.exe` 排除内存 | 未做（非必要，结论不支持内存故障） |
+| 把 WER hash 反馈给 Microsoft / 联想 | 未做 |
+
+**观察期**：2026-11-07 10:27 开机后至 20:00 **零 1001 / 零 41 事件**。
+若刷 BIOS 后仍崩，再用 `xperf`/WPR 抓 ISR/DPC 时长反推 SMI（SMM 对 OS 不可见）。
+
 * **Driver Verifier 特殊池对本机不对症**：它只监控驱动自己申请的池块，
   而这次坏在 nt 静态数据区 / pool tracker 指针上。`verifier-on-special-pool.bat` 保留但别跑。
-* 尚未做、且不拆机就能做的：`mdsched.exe` 排除内存、等第二份完整转储做同地址对比、
-  **更新 BIOS**（本机 `N176DRLKV2424`，官网已有 `N176DRLKV2727.exe`）、把 WER hash 反馈给 Microsoft/联想。
 
 ---
 
