@@ -465,7 +465,8 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            ShellLog($"WebView2 TrySuspendAsync 异常: {ex.Message}");
+            if (_webView != null && !_webView.IsDisposed && !IsDisposed)
+                ShellLog($"WebView2 TrySuspendAsync 异常: {ex.Message}");
         }
     }
 

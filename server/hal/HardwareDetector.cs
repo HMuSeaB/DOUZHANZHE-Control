@@ -120,6 +120,33 @@ public sealed class HardwareDetector
             AppLog.Write("HAL", $"HardwareDetector: WMI Win32_BaseBoard failed: {ex.Message}");
         }
 
+        // 注册表强力兜底: 当 WMI 服务异常或权限受限时，从硬件 BIOS 描述键直接读取机型信息
+        if (oem == OemVendor.Unknown)
+        {
+            try
+            {
+                using var biosKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\BIOS");
+                if (biosKey != null)
+                {
+                    var sysMfr = biosKey.GetValue("SystemManufacturer")?.ToString() ?? "";
+                    var sysProd = biosKey.GetValue("SystemProductName")?.ToString() ?? "";
+                    var sysFam = biosKey.GetValue("SystemFamily")?.ToString() ?? "";
+                    var boardProd = biosKey.GetValue("BaseBoardProduct")?.ToString() ?? "";
+                    var combined = $"{sysMfr} {sysProd} {sysFam} {boardProd}";
+                    if (combined.Contains("Bellator", StringComparison.OrdinalIgnoreCase))
+                    {
+                        oem = OemVendor.Bellator;
+                    }
+                    if (string.IsNullOrEmpty(oemBoard))
+                        oemBoard = !string.IsNullOrEmpty(boardProd) ? boardProd : sysProd;
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write("HAL", $"HardwareDetector: Registry BIOS fallback failed: {ex.Message}");
+            }
+        }
+
         var caps = vendor switch
         {
             "AMD" => PlatformCapabilities.AmdFull,
