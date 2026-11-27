@@ -16,6 +16,8 @@ public partial class Form1 : Form
     private ContextMenuStrip _trayMenu;
     private bool _closeToTray = true;
     private bool _isStartupMinimized = false;
+    private CancellationTokenSource? _suspendCts;
+    private int _suspendSeq = 0;
 
     // ---- 全局热键（数据驱动架构） ----
     [DllImport("user32.dll", SetLastError = true)]
@@ -205,7 +207,8 @@ public partial class Form1 : Form
         _webView = new WebView2
         {
             Dock = DockStyle.Fill,
-            BackColor = Color.FromArgb(13, 17, 23)
+            BackColor = Color.FromArgb(13, 17, 23),
+            Visible = !_isStartupMinimized
         };
         _webView.CoreWebView2InitializationCompleted += (s, e) =>
         {
@@ -379,7 +382,7 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
         if (_isStartupMinimized)
         {
             WindowState = FormWindowState.Minimized;
-            Hide();
+            HideToTray();
         }
 
         // ---- 全局热键初始化 ----
@@ -392,7 +395,7 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
         if (_closeToTray && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
-            Hide();
+            HideToTray();
             _trayIcon.ShowBalloonTip(3000, "斗战者控制台", "程序仍在后台运行，双击托盘图标恢复窗口。", ToolTipIcon.Info);
         }
         else
@@ -405,20 +408,116 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
     {
         if (WindowState == FormWindowState.Minimized)
         {
-            Hide();
+            HideToTray();
             if (!_isStartupMinimized)
                 _trayIcon.ShowBalloonTip(2000, "斗战者控制台", "已最小化到系统托盘。", ToolTipIcon.Info);
         }
     }
 
+    private void HideToTray()
+    {
+        Hide();
+
+        if (_webView == null || _webView.IsDisposed)
+            return;
+
+        _webView.Visible = false;
+
+        var core = _webView.CoreWebView2;
+        if (core != null)
+        {
+            try
+            {
+                core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Low;
+            }
+            catch (Exception ex)
+            {
+                ShellLog($"WebView2 MemoryUsageTargetLevel(Low) 异常: {ex.Message}");
+            }
+
+            _ = DispatchVisibilityEventAsync(true);
+
+            var seq = ++_suspendSeq;
+            _suspendCts?.Cancel();
+            _suspendCts?.Dispose();
+            var cts = _suspendCts = new CancellationTokenSource();
+            _ = DebounceSuspendAsync(seq, cts.Token);
+        }
+    }
+
+    private async Task DebounceSuspendAsync(int seq, CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(1500, token);
+            if (token.IsCancellationRequested || seq != _suspendSeq)
+                return;
+            if (Visible && WindowState != FormWindowState.Minimized)
+                return;
+            if (_webView == null || _webView.IsDisposed || _webView.CoreWebView2 == null)
+                return;
+
+            if (!_webView.Visible && !_webView.CoreWebView2.IsSuspended)
+            {
+                await _webView.CoreWebView2.TrySuspendAsync();
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            ShellLog($"WebView2 TrySuspendAsync 异常: {ex.Message}");
+        }
+    }
+
+    private async Task DispatchVisibilityEventAsync(bool hidden)
+    {
+        try
+        {
+            if (_webView == null || _webView.IsDisposed || _webView.CoreWebView2 == null)
+                return;
+
+            var script = hidden
+                ? "window.dispatchEvent(new CustomEvent('dz-visibility',{detail:{hidden:true}}));"
+                : "window.dispatchEvent(new CustomEvent('dz-visibility',{detail:{hidden:false}}));";
+            await _webView.CoreWebView2.ExecuteScriptAsync(script);
+        }
+        catch { }
+    }
+
     private void ShowWindow()
     {
+        _suspendSeq++;
+        _suspendCts?.Cancel();
+        _suspendCts?.Dispose();
+        _suspendCts = null;
+
         _isStartupMinimized = false;  // 清除开机标志，后续手动最小化正常显示气球通知
         ShowInTaskbar = true;
         Show();
         WindowState = FormWindowState.Normal;
         BringToFront();
         Activate();
+
+        if (_webView != null && !_webView.IsDisposed)
+        {
+            _webView.Visible = true;
+            var core = _webView.CoreWebView2;
+            if (core != null)
+            {
+                try
+                {
+                    if (core.IsSuspended)
+                        core.Resume();
+                    core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal;
+                }
+                catch (Exception ex)
+                {
+                    ShellLog($"WebView2 Resume 异常: {ex.Message}");
+                }
+
+                _ = DispatchVisibilityEventAsync(false);
+            }
+        }
     }
 
     private void ToggleMainWindow()
@@ -426,7 +525,7 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
         if (Visible && WindowState != FormWindowState.Minimized && Form.ActiveForm == this)
         {
             WindowState = FormWindowState.Minimized;
-            Hide();
+            HideToTray();
         }
         else
         {
@@ -436,6 +535,11 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
 
     private void ExitApp()
     {
+        _suspendSeq++;
+        _suspendCts?.Cancel();
+        _suspendCts?.Dispose();
+        _suspendCts = null;
+
         _closeToTray = false;
         _healthTimer?.Stop();
         _healthTimer?.Dispose();
