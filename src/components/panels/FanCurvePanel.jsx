@@ -50,6 +50,14 @@ const PRESETS = [
     { temp: 85, largeRpm: 4400, smallRpm: 8200 },
     { temp: 100, largeRpm: 4400, smallRpm: 8200 },
   ] },
+  { id: "cs2cool", label: "游戏降温", points: [
+    { temp: 40, largeRpm: 2600, smallRpm: 4500 },
+    { temp: 55, largeRpm: 3000, smallRpm: 6200 },
+    { temp: 65, largeRpm: 3400, smallRpm: 6800 },
+    { temp: 75, largeRpm: 3800, smallRpm: 7200 },
+    { temp: 85, largeRpm: 4200, smallRpm: 7800 },
+    { temp: 100, largeRpm: 4400, smallRpm: 8200 },
+  ] },
 ];
 
 const INTERVALS = [1000, 2000, 3000, 5000, 8000, 10000];
@@ -81,6 +89,7 @@ export default function FanCurvePanel({ mode, overrides, onCurveActiveChange }) 
   const [hysteresisC, setHysteresisC] = useState(3);
   const svgRef = useRef(null);
   const dragRef = useRef(null);
+  const importInputRef = useRef(null);
 
   const refreshRoute = useCallback(() => {
     fetchRouteInfo().then((r) => { if (r?.ok) setRouteInfo(r); }).catch(() => { /* 后端离线时保持旧路由信息 */ });
@@ -175,8 +184,58 @@ export default function FanCurvePanel({ mode, overrides, onCurveActiveChange }) 
 
   const applyPreset = useCallback((preset) => {
     setPoints(preset.points.map((p) => ({ ...p })));
-    setReadout(`已载入「${preset.label}」预设`);
-  }, []);
+    setReadout(`已载入「${preset.label}」预设${curveActive ? "，点击「应用并热更新」立即生效" : ""}`);
+  }, [curveActive]);
+
+  const handleExportConfig = useCallback(() => {
+    const payload = {
+      version: 1,
+      name: "Douzhanzhe-FanCurve",
+      exportedAt: new Date().toISOString(),
+      intervalMs,
+      hysteresisC,
+      points: [...points].sort((a, b) => a.temp - b.temp),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `fan-curve-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setReadout("已导出风扇曲线配置 (.json)");
+  }, [points, intervalMs, hysteresisC]);
+
+  const handleImportConfig = useCallback((e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || "{}"));
+        const rawPts = Array.isArray(parsed) ? parsed : parsed.points;
+        if (!Array.isArray(rawPts) || rawPts.length < 2) {
+          setReadout("导入失败：配置文件至少需要 2 个控制点");
+          return;
+        }
+        const cleaned = rawPts
+          .map((p) => ({
+            temp: snap5(clamp(Number(p.temp) || 40, T_MIN, T_MAX)),
+            largeRpm: Math.round(clamp(Number(p.largeRpm) || 2000, 1900, 4400) / 100) * 100,
+            smallRpm: Math.round(clamp(Number(p.smallRpm) || 2000, 1700, 8200) / 100) * 100,
+          }))
+          .sort((a, b) => a.temp - b.temp);
+        setPoints(cleaned);
+        if (INTERVALS.includes(Number(parsed.intervalMs))) setIntervalMs(Number(parsed.intervalMs));
+        if (HYSTERESIS_OPTIONS.includes(Number(parsed.hysteresisC))) setHysteresisC(Number(parsed.hysteresisC));
+        setReadout(`已导入「${parsed.name || file.name}」(${cleaned.length} 点)${curveActive ? "，点击「应用并热更新」生效" : ""}`);
+      } catch {
+        setReadout("导入失败：JSON 格式无效");
+      }
+    };
+    reader.readAsText(file);
+  }, [curveActive]);
 
   const handleAddPoint = useCallback(() => {
     setPoints((prev) => {
@@ -255,7 +314,7 @@ export default function FanCurvePanel({ mode, overrides, onCurveActiveChange }) 
           <span className="cp-label">预设</span>
           <div className="cp-row">
             {PRESETS.map((p) => (
-              <button key={p.id} className="cp-btn" onClick={() => applyPreset(p)} disabled={curveActive}>{p.label}</button>
+              <button key={p.id} className="cp-btn" onClick={() => applyPreset(p)}>{p.label}</button>
             ))}
           </div>
         </div>
@@ -263,13 +322,13 @@ export default function FanCurvePanel({ mode, overrides, onCurveActiveChange }) 
         <div className="curve-params">
           <label className="cp-field">
             <span>采样间隔</span>
-            <select value={intervalMs} onChange={(e) => setIntervalMs(Number(e.target.value))} disabled={curveActive}>
+            <select value={intervalMs} onChange={(e) => setIntervalMs(Number(e.target.value))}>
               {INTERVALS.map((v) => <option key={v} value={v}>{v / 1000}s</option>)}
             </select>
           </label>
           <label className="cp-field">
             <span>回差</span>
-            <select value={hysteresisC} onChange={(e) => setHysteresisC(Number(e.target.value))} disabled={curveActive}>
+            <select value={hysteresisC} onChange={(e) => setHysteresisC(Number(e.target.value))}>
               {HYSTERESIS_OPTIONS.map((v) => <option key={v} value={v}>{v}°C</option>)}
             </select>
           </label>
@@ -296,7 +355,7 @@ export default function FanCurvePanel({ mode, overrides, onCurveActiveChange }) 
               <div key={p._i} className="vs-col">
                 <div className="vs-temp">{p.temp}°C</div>
                 <input className="vs-input" type="text" inputMode="numeric" value={p[key] ?? 0} onChange={(e) => handleVsInput(p._i, key, e.target.value)} />
-                <button className="vs-del" title={`删除 ${p.temp}°C 控制点`} aria-label={`删除 ${p.temp}°C 控制点`} onClick={() => handleDeletePoint(p._i)} disabled={curveActive || sorted.length <= 2}>
+                <button className="vs-del" title={`删除 ${p.temp}°C 控制点`} aria-label={`删除 ${p.temp}°C 控制点`} onClick={() => handleDeletePoint(p._i)} disabled={sorted.length <= 2}>
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>
                 </button>
               </div>
@@ -304,11 +363,14 @@ export default function FanCurvePanel({ mode, overrides, onCurveActiveChange }) 
           })}
         </div>
         <div className="curve-point-actions">
-          <button className="btn" onClick={handleAddPoint} disabled={curveActive}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9"><path d="M12 5v14M5 12h14"/></svg>添加控制点</button>
+          <button className="btn" onClick={handleAddPoint}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9"><path d="M12 5v14M5 12h14"/></svg>添加控制点</button>
+          <input ref={importInputRef} type="file" accept=".json,application/json" style={{ display: "none" }} onChange={handleImportConfig} />
+          <button className="btn" onClick={() => importInputRef.current?.click()}>导入配置</button>
+          <button className="btn ghost" onClick={handleExportConfig}>导出配置</button>
           <span className="sp"></span>
-          <button className="btn primary" onClick={handleApply} disabled={curveActive}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9"><path d="M20 6 9 17l-5-5"/></svg>应用并启动</button>
+          <button className="btn primary" onClick={handleApply}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9"><path d="M20 6 9 17l-5-5"/></svg>{curveActive ? "应用并热更新" : "应用并启动"}</button>
           <button className="btn" onClick={handleStop} disabled={!curveActive}>停止</button>
-          <button className="btn ghost" onClick={handleResetDefaults} disabled={curveActive}>重置默认</button>
+          <button className="btn ghost" onClick={handleResetDefaults}>重置默认</button>
         </div>
       </div>
     </div>

@@ -134,9 +134,15 @@ function maybeStart() {
   initVisibility();
   if (!_unsubVis) {
     _unsubVis = subscribeVisibility((hidden) => {
-      if (!hidden && _pendingEmit) {
-        _pendingEmit = false;
-        emit();
+      if (!hidden) {
+        if (_pendingEmit) {
+          _pendingEmit = false;
+          emit();
+        }
+        if (initialized && (!_ws || _ws.readyState === WebSocket.CLOSED)) {
+          if (_reconnectTimer) { clearTimeout(_reconnectTimer); _reconnectTimer = null; }
+          connectSocket();
+        }
       }
     });
   }
