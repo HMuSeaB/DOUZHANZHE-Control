@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo } from "react";
 import { fetchGameAutoSwitchStatus, launchGameProfile, fetchProfiles } from "../../services/uxtuAdapter";
+import { isPageHidden, subscribeVisibility } from "../../utils/visibility";
 import { Skeleton, OfflineCard, EmptyState } from "../ui/PageState";
 
 const MODES = [
@@ -160,6 +161,7 @@ export default function GameProfilesPanel() {
   useEffect(() => {
     let disposed = false;
     const loadStatus = async () => {
+      if (isPageHidden()) return;
       try {
         const data = await fetchGameAutoSwitchStatus();
         if (!disposed) setSwitchStatus(data);
@@ -167,7 +169,10 @@ export default function GameProfilesPanel() {
     };
     loadStatus();
     const timer = setInterval(loadStatus, 2000);
-    return () => { disposed = true; clearInterval(timer); };
+    const unsubVis = subscribeVisibility((hidden) => {
+      if (!hidden && !disposed) loadStatus();
+    });
+    return () => { disposed = true; clearInterval(timer); unsubVis(); };
   }, []);
 
   const launchGame = async (p) => {

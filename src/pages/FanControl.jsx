@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { useControlState } from "../hooks/useControlState";
 import FanCurvePanel from "../components/panels/FanCurvePanel";
 import { fetchFanCurveStatus, fetchRouteInfo, getFanRange, MODE_FAN_DEFAULTS, resolvePerfMode } from "../services/uxtuAdapter";
+import { isPageHidden, subscribeVisibility } from "../utils/visibility";
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -48,6 +49,7 @@ export default function FanControl() {
   useEffect(() => {
     let disposed = false;
     const refresh = async () => {
+      if (isPageHidden()) return;
       try {
         const [status, route, turboRes] = await Promise.all([
           fetchFanCurveStatus(),
@@ -62,7 +64,10 @@ export default function FanControl() {
     };
     refresh();
     const timer = setInterval(refresh, 2000);
-    return () => { disposed = true; clearInterval(timer); };
+    const unsubVis = subscribeVisibility((hidden) => {
+      if (!hidden && !disposed) refresh();
+    });
+    return () => { disposed = true; clearInterval(timer); unsubVis(); };
   }, []);
 
   const toggleTurbo = async () => {

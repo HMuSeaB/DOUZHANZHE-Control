@@ -9,6 +9,7 @@ import {
   setMaxCoresForPercent,
   resolvePerfMode,
 } from "../services/uxtuAdapter";
+import { isPageHidden, subscribeVisibility, initVisibility } from "../utils/visibility";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 共享 store：把原本「每次组件挂载各自实例化一份」的 useControlState
@@ -68,6 +69,8 @@ let _maxCores = 16;
 let _ws = null;
 let _mockTimer = null;
 let _reconnectTimer = null;
+let _pendingEmit = false;
+let _unsubVis = null;
 
 // ── 订阅原语（供 useSyncExternalStore 使用）──
 function subscribe(listener) {
@@ -105,7 +108,12 @@ function setState(updater) {
   }
 
   state = next;
-  emit();
+  if (isPageHidden()) {
+    _pendingEmit = true;
+  } else {
+    _pendingEmit = false;
+    emit();
+  }
 
   // 模式切换联动（原 useEffect([settings.mode])，跳过首次加载）
   if (modeChanged && _bootstrapDone) startModeSwitch(next.settings.mode);
@@ -123,6 +131,15 @@ function emit() {
 function maybeStart() {
   if (initialized) return;
   initialized = true;
+  initVisibility();
+  if (!_unsubVis) {
+    _unsubVis = subscribeVisibility((hidden) => {
+      if (!hidden && _pendingEmit) {
+        _pendingEmit = false;
+        emit();
+      }
+    });
+  }
   if (!_bootstrapDone) {
     bootstrap();
   }
@@ -133,6 +150,8 @@ function maybeStop() {
   if (listeners.size !== 0) return;
   initialized = false;
   _bootstrapDone = false;
+  if (_unsubVis) { _unsubVis(); _unsubVis = null; }
+  _pendingEmit = false;
   if (_reconnectTimer) { clearTimeout(_reconnectTimer); _reconnectTimer = null; }
   if (_mockTimer) { clearInterval(_mockTimer); _mockTimer = null; }
   if (_ws) {
@@ -297,7 +316,7 @@ function connectSocket() {
 // ── Mock 模拟（后端不可用时，原 useEffect 逻辑）──
 function watchTelemetryMock() {
   const tick = () => {
-    if (state.backendOnline) return;
+    if (state.backendOnline || isPageHidden()) return;
     if (_lastTick === null) _lastTick = Date.now();
     const now = Date.now();
     const dt = Math.max(0.5, Math.min(3, (now - (_lastTick || Date.now())) / 1000));

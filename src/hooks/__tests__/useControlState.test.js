@@ -350,4 +350,40 @@ describe('useControlState 对外契约', () => {
     // 实例 a 同步一致
     expect(a.result.current.settings.mode).toBe('beast')
   })
+
+  it('窗口隐藏时跳过遥测重渲染并加上 dz-paused，恢复可见时同步最新状态', async () => {
+    let renderCount = 0
+    const { result } = renderHook(() => {
+      renderCount++
+      return useControlState()
+    })
+
+    await waitFor(() => {
+      expect(result.current.telemetry?.cpuUsage).toBe(11)
+    })
+
+    // 模拟 Shell 派发 dz-visibility 隐藏事件
+    act(() => {
+      window.dispatchEvent(new CustomEvent('dz-visibility', { detail: { hidden: true } }))
+    })
+    expect(document.documentElement.classList.contains('dz-paused')).toBe(true)
+
+    const rendersBeforeHiddenTicks = renderCount
+    act(() => {
+      socketHolder.lastOnData({ cpuUsage: 77, gpuUsage: 88 })
+      socketHolder.lastOnData({ cpuUsage: 91, gpuUsage: 92 })
+    })
+    // 隐藏期间不应触发 React 重渲染
+    expect(renderCount).toBe(rendersBeforeHiddenTicks)
+    expect(result.current.telemetry.cpuUsage).toBe(11)
+
+    // 恢复可见后，移除 dz-paused 并立即刷新到最新遥测
+    act(() => {
+      window.dispatchEvent(new CustomEvent('dz-visibility', { detail: { hidden: false } }))
+    })
+    expect(document.documentElement.classList.contains('dz-paused')).toBe(false)
+    expect(renderCount).toBeGreaterThan(rendersBeforeHiddenTicks)
+    expect(result.current.telemetry.cpuUsage).toBe(91)
+    expect(result.current.telemetry.gpuUsage).toBe(92)
+  })
 })

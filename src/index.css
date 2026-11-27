@@ -297,7 +297,7 @@ html[data-theme="light"] .theme-toggle .moon{display:none}
   background:color-mix(in srgb,var(--primary) 16%,transparent);color:var(--primary)}
 .sensor .top .name .chip svg{width:17px;height:17px}
 .sensor .top .live{font-size:10px;color:var(--ok);display:flex;align-items:center;gap:5px}
-.sensor .top .live .d{width:6px;height:6px;border-radius:50%;background:var(--ok);animation:pulse 1.6s infinite}
+.sensor .top .live .d{width:6px;height:6px;border-radius:50%;background:var(--ok);animation:pulse 1.6s infinite;will-change:opacity}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
 
 .ring-wrap{display:flex;align-items:center;gap:16px}
@@ -335,7 +335,7 @@ html[data-theme="light"] .theme-toggle .moon{display:none}
 .fan-row{display:grid;grid-template-columns:96px 1fr 130px;align-items:center;gap:16px;padding:11px 0}
 .fan-row + .fan-row{border-top:1px solid var(--stroke)}
 .fan-row .fname{font-size:13px;color:var(--fg-2);display:flex;align-items:center;gap:8px}
-.fan-row .fname svg{width:18px;height:18px;color:var(--fg-3);animation:spin 2.4s linear infinite}
+.fan-row .fname svg{width:18px;height:18px;color:var(--fg-3);animation:spin 2.4s linear infinite;will-change:transform}
 @keyframes spin{to{transform:rotate(360deg)}}
 .bar{height:8px;border-radius:6px;background:var(--stroke);overflow:hidden}
 .bar i{display:block;height:100%;border-radius:6px;
@@ -958,3 +958,13 @@ html[data-theme="light"] .theme-toggle .moon{display:none}
 .rename-inline{display:flex;gap:6px;align-items:center}
 
 .config-bar{overflow:visible;z-index:20}
+
+/* ============================================================
+   Visibility Pause (window hidden / minimized)
+   ============================================================ */
+html.dz-paused *,
+html.dz-paused *::before,
+html.dz-paused *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
+}
