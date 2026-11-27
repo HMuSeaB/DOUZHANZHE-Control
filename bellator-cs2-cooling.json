@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "name": "Bellator-N176-CS2+模拟器强冷配置",
+  "note": "针对 Ryzen 9 8940HX + RTX 5060 在 CS2 + 安卓模拟器高负载下的温控曲线：提前起转压制积热，保持大风扇 3000+ / 小风扇 6800~7200 可控高效区。",
+  "intervalMs": 3000,
+  "hysteresisC": 3,
+  "points": [
+    { "temp": 40, "largeRpm": 2400, "smallRpm": 3800 },
+    { "temp": 50, "largeRpm": 2700, "smallRpm": 5200 },
+    { "temp": 60, "largeRpm": 3000, "smallRpm": 6200 },
+    { "temp": 70, "largeRpm": 3400, "smallRpm": 6800 },
+    { "temp": 80, "largeRpm": 3900, "smallRpm": 7200 },
+    { "temp": 90, "largeRpm": 4300, "smallRpm": 7900 },
+    { "temp": 100, "largeRpm": 4400, "smallRpm": 8200 }
+  ]
+}
