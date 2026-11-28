@@ -82,13 +82,20 @@ export default function SystemInfoPanel({ trigger, onRefreshDone }) {
     fetchDiag();
   }, [fetchDiag]);
 
-  const fetchData = useCallback(async (isUserRefresh = false) => {
+  const fetchData = useCallback(async (isUserRefresh = false, auto = false) => {
     setLoading(true);
     try {
-      const [r1, r2] = await Promise.all([
-        fetch("/api/system/info").then(r => r.json()).catch(() => null),
-        fetch("/api/system/info-ext").then(r => r.json()).catch(() => null),
-      ]);
+      let r1 = null, r2 = null;
+      // 挂载首载时 API 可能尚未就绪（刚启动/刚装完）：失败自动重试，最多 5 次 × 1.5s；手动刷新单次
+      const attempts = auto ? 5 : 1;
+      for (let i = 0; i < attempts; i++) {
+        [r1, r2] = await Promise.all([
+          fetch("/api/system/info").then(r => r.json()).catch(() => null),
+          fetch("/api/system/info-ext").then(r => r.json()).catch(() => null),
+        ]);
+        if (r1 || r2) break;
+        if (i < attempts - 1) await new Promise(r => setTimeout(r, 1500));
+      }
       if (r1) { setInfo(r1); localStorage.setItem(LS_SYS_INFO, JSON.stringify(r1)); }
       if (r2) { setExt(r2); localStorage.setItem(LS_SYS_EXT, JSON.stringify(r2)); }
       setOffline(!r1 && !r2);
@@ -100,10 +107,10 @@ export default function SystemInfoPanel({ trigger, onRefreshDone }) {
     }
   }, []);
 
-  // 首次挂载：仅在本地缓存不完整时拉取数据；已有缓存则直接秒开，避免切换 Tab 时反复调起后端 PowerShell
+  // 首次挂载：仅在本地缓存不完整时拉取数据（含启动阶段 5 次自动重试）；已有缓存则直接秒开
   useEffect(() => {
     if (!info || !ext) {
-      fetchData(false);
+      fetchData(false, true);
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -163,7 +170,6 @@ export default function SystemInfoPanel({ trigger, onRefreshDone }) {
         { k: "总容量", v: i.memoryTotalGB ? `${i.memoryTotalGB} GB` : "—" },
         { k: "频率", v: memSpeedText },
         { k: "插槽占用", v: e.sticks ? `${e.sticks.length} / ${e.memorySlots || e.sticks.length}` : "—" },
-        { k: "时序", v: e.memoryTiming || "—" },
       ],
     },
     {
@@ -223,7 +229,6 @@ export default function SystemInfoPanel({ trigger, onRefreshDone }) {
         { k: "机型", v: i.systemModel || "—" },
         { k: "显示屏", v: e.displaySpec || "—" },
         { k: "网卡", v: e.networkCard || "—" },
-        { k: "保修状态", v: e.warrantyStatus ? `${e.warrantyStatus}` : "—" },
       ],
     },
   ];

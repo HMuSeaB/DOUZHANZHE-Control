@@ -30,7 +30,39 @@ var _appDataDir = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
     "Douzhanzhe Console");
 var _logDir = Path.Combine(_appDataDir, "logs");
-AppLog.Init(_logDir);
+// 开发实例与正式版分文件写（app-dev.log / app.log），避免两边日志互相覆盖
+AppLog.Init(_logDir, Douzhanzhe.Shared.InstanceIdentity.LogSuffix);
+
+// 安装/升级期的静默维护模式（--maintenance / --autostart）：
+// 结束旧实例、清理遗留 WebView2、停删旧驱动服务与旧计划任务。
+// 全部在进程内完成，安装器无需再调 taskkill/sc/schtasks/cmd，因而不闪任何控制台窗口。
+//
+// ★ 必须先于下面的互斥检测处理：它的职责恰恰是"清理占着 3100 的正式版"。
+//   若先做互斥检测，正式版在跑时维护助手会自己先退出 → 安装时的静默清理完全失效
+//   （日志里一条 [Maintenance] 记录都没有）。
+if (MaintenanceMode.TryRun(args)) return;
+
+// 开发实例与正式版互斥检测
+// 正式版固定监听 3100；开发实例（3101）与正式版会争抢同一套硬件
+//（EC/SMU 写、风扇控制、PawnIO）和 WMI 服务，必须互斥。
+// 这里由代码自己检测并拒绝启动，而不是靠人工去关正式版。
+if (!Douzhanzhe.Shared.InstanceIdentity.IsInstalled)
+{
+    var installedRunning = Douzhanzhe.Shared.InstanceIdentity.IsPortInUse(3100);
+    if (installedRunning)
+    {
+        var msg = "检测到正式安装版后端正在运行（端口 3100 被占用）。" +
+                  "开发实例与正式版会争抢同一套硬件（EC/SMU 写、风扇控制）与 WMI 服务，" +
+                  "请先退出正式版（托盘图标 → 退出）再启动开发实例。";
+        AppLog.Write("Startup", msg);
+        Console.Error.WriteLine(msg);
+        return;
+    }
+}
+
+// 启动耗时基准：用于诊断"端口 3100 何时可用"
+// （此前 ProcessMonitorService 构造函数里同步建立 WMI 订阅，把就绪拖到 ~20s）
+var _procStartUtc = DateTime.UtcNow;
 
 // 解析监听端口，用于给会话令牌文件加端口后缀（安装版 3100 与开发实例 3101 共用同一目录，
 // 同名文件会互相覆盖，导致先启动的实例对所有带令牌请求 403）。解析失败则回退旧文件名。
@@ -87,7 +119,17 @@ builder.Services.AddSingleton<FanCurveService>(sp => new FanCurveService(
     sp.GetRequiredService<WmiInterface>(),
     sp.GetRequiredService<ILogger<FanCurveService>>(),
     configDir));
-builder.Services.AddHostedService(sp => new BackgroundRotationService(configDir));
+builder.Services.AddSingleton<BackgroundRotationService>(sp => new BackgroundRotationService(configDir));
+builder.Services.AddHostedService(sp => sp.GetRequiredService<BackgroundRotationService>());
+// 游戏封面服务（双注册: 具体类型供端点注入, HostedService 驱动后台队列）
+builder.Services.AddSingleton<GameCoverService>(sp => new GameCoverService(configDir, sp.GetRequiredService<GameProfileService>()));
+builder.Services.AddHostedService(sp => sp.GetRequiredService<GameCoverService>());
+builder.Services.AddCors(o => o.AddDefaultPolicy(p =>
+    p.WithOrigins(
+        "http://localhost:3100", "http://127.0.0.1:3100",
+        "http://localhost:3101", "http://127.0.0.1:3101")
+     .AllowAnyMethod()
+     .AllowAnyHeader()));
 builder.Services.ConfigureHttpJsonOptions(o =>
     o.SerializerOptions.IncludeFields = true);
 // last-mode.json：记录当前选中配置 id 的唯一权威持久化文件。
@@ -166,6 +208,32 @@ catch (Exception ex)
     Log($"PawnIO InitPawnIO 异常: {ex.Message}");
 }
 
+// ---- 开机自启任务自愈：修复存量任务的 72h ExecutionTimeLimit ----
+// 背景：安装器 (douzhanzhe-setup.iss) 创建的任务为 PT0S（无限），但设置页开关路径
+// 曾未显式设置该字段，TaskScheduler 库默认 72 小时，导致 shell 连续运行满 72h 被
+// 任务计划程序静默硬杀（表现为托盘图标消失、后端成孤儿进程，且无任何崩溃日志）。
+// v2.0.2 起注册时显式置零（见 /api/autostart），此处对存量坏任务做一次性修复。
+_ = System.Threading.Tasks.Task.Run(async () =>
+{
+    try
+    {
+        await System.Threading.Tasks.Task.Delay(5_000); // 避开启动高峰，延迟执行
+        const string autoStartTaskName = "DouzhanzheControl";
+        using var ts = new TaskService();
+        var existing = ts.RootFolder.AllTasks.FirstOrDefault(t => t.Name == autoStartTaskName);
+        if (existing == null) return; // 未开启自启，无需处理
+        var limit = existing.Definition.Settings.ExecutionTimeLimit;
+        if (limit == TimeSpan.Zero) return; // 已是无限，正常
+        existing.Definition.Settings.ExecutionTimeLimit = TimeSpan.Zero;
+        existing.RegisterChanges();
+        Log($"[AutoStart] 自启任务 '{autoStartTaskName}' 的 ExecutionTimeLimit={limit}（会触发 72h 硬终止 bug），已修复为无限 (PT0S)");
+    }
+    catch (Exception ex)
+    {
+        Log($"[AutoStart] 自启任务自愈检查失败: {ex.Message}");
+    }
+});
+
 // ---- 性能设置持久化 (按模式存储) ----
 var _perfLock = new object();
 var _jsonWriteLock = new object();
@@ -209,9 +277,12 @@ bool IsBuiltinConfig(string cfgId)
     => cfgId is "cfg-silent" or "cfg-office" or "cfg-beast" or "cfg-gaming"
        || _modeToThermal.ContainsKey(cfgId);
 
+var _modeSwitchGate = new SemaphoreSlim(1, 1);
+
 // 启动注入 ProcessMonitor 的配置解析依赖（必须在上述局部函数已声明后调用）
 app.Services.GetRequiredService<ProcessMonitorService>().Configure(
-    () => CurrentMode(), ResolveConfigThermal);
+    () => CurrentMode(), ResolveConfigThermal,
+    mode => ApplyModeConfigAsync(mode));
 
 void ApplyThermalMode(string mode)
 {
@@ -263,14 +334,42 @@ bool SavePerfOverrides(Action<PerformanceOverrides> mutate, string? mode = null)
                 Log($"[overrides] ✗ 保存失败：ProfileService 未接受 id '{id}'");
                 return false;
             }
+            Log($"[overrides] ✓ saved → config '{id}'");
+            return true;
         }
         catch (Exception ex)
         {
             Log($"[overrides] save failed: {ex.Message}");
             return false;
         }
-        Log($"[overrides] ✓ saved → config '{id}'");
-        return true;
+    }
+}
+
+static List<PerCoreCoEntry> SnapshotPerCoreCO(IEnumerable<PerCoreCoEntry>? entries)
+    => entries?.Select(e => e.Clone()).ToList() ?? new List<PerCoreCoEntry>();
+
+static bool AllPerCoreCOOk(IReadOnlyList<PerCoreCoResult> results, int expectedCount)
+    => results.Count == expectedCount
+       && results.All(r => r.Status == (byte)RyzenSmu.SmuStatus.Ok);
+
+static (bool Ok, string Target, IReadOnlyList<PerCoreCoResult> Results) RollbackPerCoreCO(
+    ISmuControl ctrl, IReadOnlyList<PerCoreCoEntry>? previous)
+{
+    var target = previous is { Count: > 0 }
+        ? previous.Select(e => e.Clone()).ToList()
+        : PerCoreCoTopology.AllCores(0);
+    var targetName = previous is { Count: > 0 } ? "previous" : "zero";
+    try
+    {
+        var results = ctrl.ApplyPerCoreCO(target);
+        bool ok = AllPerCoreCOOk(results, target.Count);
+        AppLog.Write("CO", $"rollback target={targetName} status={(ok ? "OK" : "FAILED")} ({results.Count(r => r.Status == (byte)RyzenSmu.SmuStatus.Ok)}/{target.Count})");
+        return (ok, targetName, results);
+    }
+    catch (Exception ex)
+    {
+        AppLog.Write("CO", $"rollback target={targetName} exception: {ex.Message}");
+        return (false, targetName, Array.Empty<PerCoreCoResult>());
     }
 }
 
@@ -351,7 +450,6 @@ SystemEvents.PowerModeChanged += (sender, e) =>
 {
     if (e.Mode == PowerModes.Suspend)
     {
-        // 系统即将进入睡眠，暂停 ParameterGuard 和 HealthWatchdog 恢复
         _pgSuppress = true;
         TelemetryBackgroundService.SetSleeping(true);
         Log("[PowerEvent] 系统即将睡眠，暂停 ParameterGuard + HealthWatchdog");
@@ -363,14 +461,11 @@ SystemEvents.PowerModeChanged += (sender, e) =>
         {
             try
             {
-                // DriverBridge 睡眠恢复（v2.0 PawnIO 驱动持久，无需重连）
                 AppLog.Write("DriverBridge", "睡眠恢复: PawnIO 驱动持久，无需重连");
 
-                // NVAPI 也需要重新初始化（GPU 驱动可能在睡眠后重新加载）
                 var nv = app.Services.GetRequiredService<NvapiGpuController>();
                 nv.Init();
 
-                // GPU 模式恢复 (从 gpu-mode.json)
                 var saved = JsonRead<Dictionary<string, int>>("gpu-mode.json", new Dictionary<string, int>());
                 if (saved.TryGetValue("gpuMode", out int mode) && mode >= 0 && mode <= 2)
                 {
@@ -384,16 +479,13 @@ SystemEvents.PowerModeChanged += (sender, e) =>
                     }
                 }
 
-                // 恢复所有性能设置 (CPU/SMU/GPU/NVAPI/固定风扇)
                 await RestoreAllPerfSettings("PowerEvent");
 
-                // 自定义风扇曲线: 重新下发 ITSM 模式 + 重置 ShouldWrite 状态
                 var fanCurve = app.Services.GetRequiredService<FanCurveService>();
                 fanCurve.RecoverAfterSleep();
 
                 Log("[PowerEvent] 全部恢复完成");
 
-                // 等 SMU 完全稳定后再恢复 ParameterGuard 和 HealthWatchdog
                 await System.Threading.Tasks.Task.Delay(30_000);
                 _pgSuppress = false;
                 TelemetryBackgroundService.SetSleeping(false);
@@ -406,6 +498,7 @@ SystemEvents.PowerModeChanged += (sender, e) =>
         });
     }
 };
+
 // ---- JSON persistence helpers ----
 T JsonRead<T>(string fileName, T fallback) where T : class
 {
@@ -545,6 +638,25 @@ int RestoreSmu(string tag, PerformanceOverrides o)
         }
         catch (Exception ex) { Log($"[{tag}] SMU BatchApply failed: {ex.Message}"); }
     }
+
+    // 逐核 CO：所有重放路径都下发，包含 ParameterGuard 的 60 秒周期与 PowerModeChanged 睡眠恢复。
+    // 实测 16 条 SMU 命令一次批量仅约 15ms，周期重放和唤醒即时恢复均无固件压力。
+    // 顺序上放在全核 CO 之后（两者互斥，正常配置不会同时出现）。
+    if (o.Smu.PerCoreCo is { Count: > 0 } perCore)
+    {
+        try
+        {
+            var amdCtrl = _newSmu.Value;
+            if (amdCtrl != null)
+            {
+                var rc = amdCtrl.ApplyPerCoreCO(perCore);
+                int ok = rc.Count(r => r.Status == (byte)RyzenSmu.SmuStatus.Ok);
+                restored += ok;
+                Log($"[{tag}] SMU per-core CO → {ok}/{rc.Count} 核");
+            }
+        }
+        catch (Exception ex) { Log($"[{tag}] SMU per-core CO failed: {ex.Message}"); }
+    }
     return restored;
 }
 
@@ -654,6 +766,102 @@ async System.Threading.Tasks.Task RestoreAllPerfSettings(string tag)
         }
     }
     catch (Exception ex) { Log($"[{tag}] Fan target failed: {ex.Message}"); }
+}
+
+// ---- 模式切换唯一实现（手动 API 与游戏自动切换共用） ----
+async Task<PerformanceOverrides> ApplyModeConfigAsync(string reqMode)
+{
+    await _modeSwitchGate.WaitAsync();
+    try
+    {
+        return await ApplyModeConfigCoreAsync(reqMode);
+    }
+    finally
+    {
+        _modeSwitchGate.Release();
+    }
+}
+
+async Task<PerformanceOverrides> ApplyModeConfigCoreAsync(string reqMode)
+{
+    Log($"[mode/apply] ← mode={reqMode}");
+    SetCurrentMode(reqMode);
+    // thermal 先：用唯一解包点把配置 id → 性能模式裸名，再下发 EC（用户配置也能正确下发生效散热模式）
+    ApplyThermalMode(ResolveConfigThermal(reqMode));
+    await System.Threading.Tasks.Task.Delay(250); // 等 EC 完成模式预设加载
+
+    var overrides = LoadPerfOverrides();
+    // 用户自建 profile: 从 ProfileService 加载配置（内置模式使用 overrides-{mode}.json）
+    var profileSvc = app.Services.GetRequiredService<ProfileService>();
+    var isBuiltin = IsBuiltinConfig(reqMode);
+    if (!isBuiltin)
+    {
+        var profileData = profileSvc.GetById(reqMode);
+        if (profileData.HasValue)
+        {
+            overrides = profileData.Value.Overrides;
+            // 同步写入 overrides-{id}.json，供 ParameterGuard 周期性重发
+            SavePerfOverrides(o =>
+            {
+                o.Cpu = overrides.Cpu;
+                o.Gpu = overrides.Gpu;
+                o.Nvapi = overrides.Nvapi;
+                o.Smu = overrides.Smu;
+                o.Fan = overrides.Fan;
+                o.PowerPlan = overrides.PowerPlan;
+            }, reqMode);
+            Log($"[mode/apply] 加载用户 profile '{reqMode}' 的配置");
+        }
+    }
+
+    // 非覆盖通道: 直接调用硬件控制器重置（绕过 SavePerfOverrides，避免并发模式切换写错文件）
+    var gpuCtrl = app.Services.GetRequiredService<GpuController>();
+    var nvCtrl = app.Services.GetRequiredService<NvapiGpuController>();
+    var cpuReset = app.Services.GetRequiredService<CpuPowerController>();
+
+    // GPU+nvapi 一组，CPU powercfg+电源计划一组；两组互不依赖，保持原有并行边界。
+    var gpuResetTask = System.Threading.Tasks.Task.Run(() =>
+    {
+        if (!overrides.Gpu.CoreFreqMhz.HasValue && !overrides.Gpu.FreqLocked.HasValue)
+        {
+            try { gpuCtrl.ResetGpuClocks(); } catch { }
+        }
+        if (!overrides.Gpu.MemFreqLevel.HasValue)
+        {
+            try { gpuCtrl.ResetMemoryClocks(); } catch { }
+        }
+        if (!overrides.Nvapi.OcCoreOffsetMhz.HasValue && !overrides.Nvapi.OcMemOffsetMhz.HasValue)
+        {
+            try { nvCtrl.SetP0Offset(0, 0); } catch { }
+        }
+        if (!overrides.Nvapi.ThermalLimitC.HasValue)
+        {
+            try { nvCtrl.SetThermalLimit(87); } catch { }
+        }
+    });
+
+    var cpuResetTask = System.Threading.Tasks.Task.Run(() =>
+    {
+        if (!overrides.Cpu.FreqLimitMhz.HasValue && !overrides.Cpu.TurboEnabled.HasValue
+            && !overrides.Cpu.CoreLimitPercent.HasValue)
+        {
+            try { cpuReset.ApplyCpuAsync(0, true, 100).GetAwaiter().GetResult(); } catch { }
+            SavePerfOverrides(o =>
+            {
+                o.Cpu.FreqLimitMhz = null;
+                o.Cpu.TurboEnabled = null;
+                o.Cpu.CoreLimitPercent = null;
+            }, reqMode);
+        }
+        if (!overrides.PowerPlan.HasValue)
+        {
+            try { app.Services.GetRequiredService<HardwareAbstractionLayer>().PowerPlan = 0; } catch { }
+        }
+    });
+
+    await System.Threading.Tasks.Task.WhenAll(gpuResetTask, cpuResetTask);
+    await RestoreAllPerfSettings("switch");
+    return overrides;
 }
 
 // ---- ParameterGuard: 60 秒周期性幂等重发计算类参数 ----
@@ -776,8 +984,8 @@ _ = System.Threading.Tasks.Task.Run(() =>
                 continue;
             }
 
-            // 读取固件当前 GPU mode
-            byte firmware = wmiStartup.GetGpuMode();
+            // 读取固件当前 GPU mode（必须实时值，走 Fresh 绕过缓存）
+            byte firmware = wmiStartup.GetGpuModeFresh();
             Log($"[Startup] Firmware GPU mode={firmware}, saved={( hasSaved ? mode.ToString() : "none" )}");
 
             // 有存档且有效 → 恢复到存档值（尊重用户选择，包括 iGPU-only）
@@ -796,7 +1004,7 @@ _ = System.Threading.Tasks.Task.Run(() =>
                     System.Threading.Thread.Sleep(2000);
                     continue;
                 }
-                byte current = wmiStartup.GetGpuMode();
+                byte current = wmiStartup.GetGpuModeFresh();
                 if (current == mode)
                 {
                     Log($"[Startup] GPU mode restored to {mode} (verified)");
@@ -846,7 +1054,7 @@ app.Map("/ws", async (HttpContext ctx) =>
         var buf = new byte[4096];
         while (ws.State == WebSocketState.Open)
         {
-            WebSocketReceiveResult result = null;
+            WebSocketReceiveResult? result = null;
             try { result = await ws.ReceiveAsync(buf, CancellationToken.None); }
             catch (WebSocketException) { break; }
             if (result != null && result.MessageType == WebSocketMessageType.Close) break;
@@ -898,65 +1106,36 @@ app.MapGet("/api/telemetry", (HardwareAbstractionLayer hal, WmiInterface wmi) =>
         gpuMode = wmi.Available ? wmi.GetGpuMode().ToString() : null,
     });
 });
+// 扩展系统信息服务（C# 直查，替代 sysinfo-ext.ps1 子进程架构）
+var _sysInfoSvc = new SystemInfoService();
+
 app.MapGet("/api/system/info", (HardwareAbstractionLayer hal) =>
 {
     return Results.Json(new
     {
         systemModel = hal.SystemModel,
+        systemManufacturer = _sysInfoSvc.SystemManufacturer,
         cpuName = hal.CpuName,
         cpuCores = hal.CpuCores,
-        cpuFreq = Math.Round((double)hal.CpuFreq, 1),
+        cpuThreads = hal.CpuThreads,
+        cpuBaseFreq = Math.Round((double)hal.CpuBaseFreqMHz / 1000, 2), // 标称基频 GHz（Win32_Processor.MaxClockSpeed）
+        cpuMaxFreq = hal.CpuBoostGHz > 0 ? (double?)hal.CpuBoostGHz : null, // 按型号查表（斗战者在售 SKU），表外返回 null
+        cpuFreq = Math.Round((double)hal.CpuFreq, 1),                   // 兼容保留（当前实时频率）
+        cpuL3Cache = hal.CpuL3CacheMB,
         gpuDiscrete = hal.GpuDiscreteName,
         gpuIntegrated = hal.GpuIntegratedName,
+        gpuVramGB = hal.GpuVram,
+        gpuTgp = _sysInfoSvc.TgpW > 0 ? (double?)_sysInfoSvc.TgpW : null, // nvidia-smi power.limit
+        gpuDx = _sysInfoSvc.DirectXVersion,
         memoryTotalGB = hal.MemoryTotalGB,
         memoryFreq = hal.MemoryFreq,
         diskTotalGB = hal.DiskTotalGB,
+        diskFreeGB = hal.DiskFreeGB,
     });
 });
 
-// Extended system info (BIOS/OS/disks/memory sticks/GPU driver) — single PowerShell call
-var _sysInfoExtCache = "";
-var _sysInfoExtTime = DateTime.MinValue;
-app.MapGet("/api/system/info-ext", () =>
-{
-    if ((DateTime.UtcNow - _sysInfoExtTime).TotalSeconds < 60 && !string.IsNullOrEmpty(_sysInfoExtCache))
-        return Results.Content(_sysInfoExtCache, "application/json; charset=utf-8");
-    try
-    {
-        // bin/<config>/net8.0/ → project root (up 3), or bin/run/ or bin/build/ → project root (up 2)
-        var scriptPath = Path.Combine(AppContext.BaseDirectory, "sysinfo-ext.ps1");
-        if (!File.Exists(scriptPath))
-            scriptPath = Path.Combine(AppContext.BaseDirectory, "..", "..", "sysinfo-ext.ps1");
-        if (!File.Exists(scriptPath))
-            scriptPath = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "sysinfo-ext.ps1");
-        if (!File.Exists(scriptPath))
-            scriptPath = Path.Combine(Directory.GetCurrentDirectory(), "sysinfo-ext.ps1");
-        using var p = new System.Diagnostics.Process
-        {
-            StartInfo = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "powershell",
-                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\"",
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                CreateNoWindow = true
-            }
-        };
-        p.Start();
-        if (!p.WaitForExit(8000)) { p.Kill(); return Results.Json(new { error = "timeout" }); }
-        var json = p.StandardOutput.ReadToEnd().Trim();
-        if (!string.IsNullOrEmpty(json))
-        {
-            _sysInfoExtCache = json;
-            _sysInfoExtTime = DateTime.UtcNow;
-        }
-        return Results.Content(_sysInfoExtCache, "application/json; charset=utf-8");
-    }
-    catch (Exception ex)
-    {
-        return Results.Json(new { error = ex.Message });
-    }
-});
+// 扩展系统信息（BIOS/OS/磁盘/内存条/电池/显示器/网卡等）—— C# 直查 + 分级缓存
+app.MapGet("/api/system/info-ext", () => Results.Json(_sysInfoSvc.GetExtSnapshot()));
 
 app.MapGet("/api/health", (HardwareAbstractionLayer hal) =>
 {
@@ -1026,6 +1205,40 @@ app.MapGet("/api/platform/info", (HardwareDetector detector, HardwareAbstraction
         ecCpuTemp = hal.CpuTemperature,
         ecGpuTemp = hal.GpuTemperature,
     });
+});
+
+// ---- 重启系统：GPU 模式切换后立即生效 ----
+app.MapPost("/api/system/restart", () =>
+{
+    try
+    {
+        Log("[system] 收到立即重启请求（GPU 模式切换）");
+        var psi = new ProcessStartInfo("shutdown.exe")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WindowStyle = ProcessWindowStyle.Hidden
+        };
+        psi.ArgumentList.Add("/r");
+        psi.ArgumentList.Add("/t");
+        psi.ArgumentList.Add("5");
+        psi.ArgumentList.Add("/f");
+        psi.ArgumentList.Add("/c");
+        psi.ArgumentList.Add("斗战者控制台：GPU 模式已切换，系统将在 5 秒后重启。");
+
+        using var process = Process.Start(psi);
+        if (process == null || !process.WaitForExit(3000))
+            return Results.Problem("无法启动系统重启命令", statusCode: 500);
+        if (process.ExitCode != 0)
+            return Results.Problem($"系统重启命令失败（退出码 {process.ExitCode}）", statusCode: 500);
+
+        return Results.Json(new { ok = true, delaySeconds = 5 });
+    }
+    catch (Exception ex)
+    {
+        Log($"[system] 重启请求失败: {ex.Message}");
+        return Results.Problem(ex.Message, statusCode: 500);
+    }
 });
 
 // ---- 优雅关闭: 停止内核驱动 + 触发应用退出 ----
@@ -1328,6 +1541,14 @@ app.MapPost("/api/smu/set", (SmuSetRequest req, HardwareDetector detector, strin
         var platform = detector.Detect();
         Log($"[smu/set] ← {req.Parameter}={req.ValueM} (vendor={platform.Vendor})");
 
+        // 全核 CO 与逐核 CO 互斥（两个方向都校验，避免两套值互相覆盖）
+        if (req.Parameter == "co_all")
+        {
+            var existing = ProfileLoadOverrides(mode ?? CurrentMode());
+            if (existing.Smu.PerCoreCo is { Count: > 0 })
+                return Results.Json(new { ok = false, error = "逐核心降压已启用，与全核电压调节互斥：请先清除逐核心降压" });
+        }
+
         var ctrl = platform.IsIntel ? (ISmuControl?)_intelSmu.Value : (ISmuControl?)_newSmu.Value;
         if (ctrl == null)
             return Results.Json(new { ok = false, error = "SMU 控制器未初始化" });
@@ -1344,6 +1565,10 @@ app.MapPost("/api/smu/set", (SmuSetRequest req, HardwareDetector detector, strin
 
         if (rc == -2)
             return Results.Json(new { ok = false, error = "unknown parameter: " + req.Parameter });
+
+        // 硬件写入失败时不落盘，避免把没生效的值当成后续恢复来源
+        if (rc != 0)
+            return Results.Json(new { ok = rc == 0, rc });
 
         // 持久化
         var modeVal = req.ValueM;
@@ -1362,6 +1587,270 @@ app.MapPost("/api/smu/set", (SmuSetRequest req, HardwareDetector detector, strin
         return Results.Json(new { ok = false, error = ex.Message });
     }
 });
+// ---- AMD 逐核 Curve Optimizer ----
+// 约定：
+//   1. 全核 CO 与逐核 CO 互斥（二选一），两个方向都校验；
+//   2. 逐条返回 SMU 状态码，只有全部成功才持久化，避免把没生效的值写进配置；
+//   3. 拓扑 / 范围 / 命令由后端下发，前端不写死 CCD 与核心数；
+//   4. probe 只发只读命令，不做任何电压曲线写入。
+app.MapGet("/api/smu/co-per-core", (HardwareDetector detector) =>
+{
+    try
+    {
+        var platform = detector.Detect();
+        var o = LoadPerfOverrides();
+        return Results.Json(new
+        {
+            ok = true,
+            supported = platform.IsAmd,
+            vendor = platform.Vendor,
+            topology = new { ccdCount = PerCoreCoTopology.CcdCount, coresPerCcd = PerCoreCoTopology.CoresPerCcd },
+            limits = new { minMv = PerCoreCoTopology.MinOffsetMv, maxMv = PerCoreCoTopology.MaxOffsetMv },
+            coAll = o.Smu.CoAll,
+            perCoreCo = o.Smu.PerCoreCo ?? new List<PerCoreCoEntry>(),
+            commands = new { primary = "RSMU 0x06", fallback = "MP1 0x35", probe = "RSMU 0xD5" },
+        });
+    }
+    catch (Exception ex)
+    {
+        return Results.Json(new { ok = false, error = ex.Message });
+    }
+});
+
+app.MapPost("/api/smu/co-per-core", (PerCoreCoApplyRequest req, HardwareDetector detector, string? mode = null) =>
+{
+    try
+    {
+        var platform = detector.Detect();
+        if (!platform.IsAmd)
+            return Results.Json(new { ok = false, error = "逐核心降压仅在 AMD 锐龙平台可用" });
+
+        var ctrl = _newSmu.Value;
+        if (ctrl == null)
+            return Results.Json(new { ok = false, error = "AMD SMU 控制器未初始化（RyzenSMU.bin / PawnIO 不可用）" });
+
+        var offsets = req.Offsets;
+        if (offsets == null || offsets.Count == 0)
+            return Results.Json(new { ok = false, error = "offsets 不能为空；清空请用 /api/smu/co-per-core/clear" });
+        var maxCores = PerCoreCoTopology.CcdCount * PerCoreCoTopology.CoresPerCcd;
+        if (offsets.Count > maxCores)
+            return Results.Json(new { ok = false, error = $"offsets 数量 {offsets.Count} 超过物理核心数 {maxCores}" });
+
+        var seen = new HashSet<(int Ccd, int Core)>();
+        foreach (var e in offsets)
+        {
+            if (!PerCoreCoTopology.IsValid(e.Ccd, e.Core, e.Mv))
+                return Results.Json(new
+                {
+                    ok = false,
+                    error = $"参数越界 ccd={e.Ccd} core={e.Core} mv={e.Mv}；允许 ccd 0..{PerCoreCoTopology.CcdCount - 1}, core 0..{PerCoreCoTopology.CoresPerCcd - 1}, mv {PerCoreCoTopology.MinOffsetMv}..{PerCoreCoTopology.MaxOffsetMv}"
+                });
+            if (!seen.Add((e.Ccd, e.Core)))
+                return Results.Json(new { ok = false, error = $"重复核心 ccd={e.Ccd} core={e.Core}" });
+        }
+
+        var targetMode = mode ?? CurrentMode();
+        var existing = ProfileLoadOverrides(targetMode);
+        if (existing.Smu.CoAll != null)
+            return Results.Json(new { ok = false, error = "全核电压调节与逐核心降压互斥：请先清除「电压调节 · 降压」覆盖" });
+        if (offsets.All(e => e.Mv == 0))
+            return Results.Json(new { ok = false, error = "全部为 0 时请用 /api/smu/co-per-core/clear 复位" });
+
+        Log($"[co-per-core] ← {offsets.Count} 核 (mode={targetMode})");
+        var previous = SnapshotPerCoreCO(existing.Smu.PerCoreCo);
+        IReadOnlyList<PerCoreCoResult> results;
+        try
+        {
+            results = ctrl.ApplyPerCoreCO(offsets);
+        }
+        catch (Exception ex)
+        {
+            var rollback = RollbackPerCoreCO(ctrl, previous);
+            Log($"[co-per-core] apply exception: {ex.Message}; rollback={rollback.Target}/{rollback.Ok}");
+            return Results.Json(new
+            {
+                ok = false,
+                applied = 0,
+                total = offsets.Count,
+                persisted = false,
+                rollbackAttempted = true,
+                rollbackOk = rollback.Ok,
+                rollbackTarget = rollback.Target,
+                rollbackResults = rollback.Results,
+                error = $"逐核下发异常：{ex.Message}；已尝试回滚到{(rollback.Target == "previous" ? "上一组配置" : "全 0")}",
+            });
+        }
+
+        int applied = results.Count(r => r.Status == (byte)RyzenSmu.SmuStatus.Ok);
+        bool allOk = AllPerCoreCOOk(results, offsets.Count);
+        if (!allOk)
+        {
+            var rollback = RollbackPerCoreCO(ctrl, previous);
+            Log($"[co-per-core] → {applied}/{results.Count} 成功; rollback={rollback.Target}/{rollback.Ok}");
+            return Results.Json(new
+            {
+                ok = false,
+                applied,
+                total = results.Count,
+                persisted = false,
+                rollbackAttempted = true,
+                rollbackOk = rollback.Ok,
+                rollbackTarget = rollback.Target,
+                rollbackResults = rollback.Results,
+                warning = rollback.Ok
+                    ? $"部分核心未通过 SMU 状态检查，配置未保存；已回滚到{(rollback.Target == "previous" ? "上一组配置" : "全 0")}"
+                    : $"部分核心未通过 SMU 状态检查，配置未保存；回滚也未全部成功，请立即点「全部归零」并检查 SMU/PawnIO",
+                results,
+            });
+        }
+
+        var snapshot = offsets.Select(e => e.Clone()).ToList();
+        bool persisted = SavePerfOverrides(o => o.Smu.PerCoreCo = snapshot, targetMode);
+        if (!persisted)
+        {
+            var rollback = RollbackPerCoreCO(ctrl, previous);
+            Log($"[co-per-core] save failed; rollback={rollback.Target}/{rollback.Ok}");
+            return Results.Json(new
+            {
+                ok = false,
+                applied,
+                total = results.Count,
+                persisted = false,
+                rollbackAttempted = true,
+                rollbackOk = rollback.Ok,
+                rollbackTarget = rollback.Target,
+                rollbackResults = rollback.Results,
+                warning = rollback.Ok
+                    ? "SMU 写入成功，但配置保存失败；已回滚到上一组配置或全 0"
+                    : "SMU 写入成功，但配置保存失败；回滚也未全部成功，请立即点「全部归零」并检查 SMU/PawnIO",
+                results,
+            });
+        }
+
+        Log($"[co-per-core] → {applied}/{results.Count} 成功, persisted=true");
+        return Results.Json(new
+        {
+            ok = true,
+            applied,
+            total = results.Count,
+            persisted = true,
+            rollbackAttempted = false,
+            results,
+        });
+    }
+    catch (Exception ex)
+    {
+        Log($"[co-per-core] ✗ {ex.Message}");
+        return Results.Json(new { ok = false, error = ex.Message });
+    }
+});
+
+app.MapPost("/api/smu/co-per-core/clear", (HardwareDetector detector, string? mode = null) =>
+{
+    try
+    {
+        var platform = detector.Detect();
+        if (!platform.IsAmd)
+            return Results.Json(new { ok = false, error = "逐核心降压仅在 AMD 锐龙平台可用" });
+
+        var targetMode = mode ?? CurrentMode();
+        var previous = SnapshotPerCoreCO(ProfileLoadOverrides(targetMode).Smu.PerCoreCo);
+        var ctrl = _newSmu.Value;
+        if (ctrl == null)
+        {
+            return Results.Json(new
+            {
+                ok = false,
+                applied = 0,
+                total = PerCoreCoTopology.CcdCount * PerCoreCoTopology.CoresPerCcd,
+                persisted = false,
+                error = "AMD SMU 控制器未初始化；逐核配置保持不变",
+            });
+        }
+
+        var results = ctrl.ResetPerCoreCO();
+        int applied = results.Count(r => r.Status == (byte)RyzenSmu.SmuStatus.Ok);
+        bool allOk = AllPerCoreCOOk(results, PerCoreCoTopology.CcdCount * PerCoreCoTopology.CoresPerCcd);
+        if (!allOk)
+        {
+            Log($"[co-per-core/clear] 复位 {applied}/{results.Count} 核，配置保持不变");
+            return Results.Json(new
+            {
+                ok = false,
+                applied,
+                total = results.Count,
+                persisted = false,
+                error = "逐核写 0 未全部成功；配置保持不变，请重试",
+                results,
+            });
+        }
+
+        bool persisted = SavePerfOverrides(o => o.Smu.PerCoreCo = null, targetMode);
+        if (!persisted)
+        {
+            var rollback = RollbackPerCoreCO(ctrl, previous);
+            Log($"[co-per-core/clear] 配置清除失败; rollback={rollback.Target}/{rollback.Ok}");
+            return Results.Json(new
+            {
+                ok = false,
+                applied,
+                total = results.Count,
+                persisted = false,
+                rollbackAttempted = true,
+                rollbackOk = rollback.Ok,
+                rollbackTarget = rollback.Target,
+                rollbackResults = rollback.Results,
+                error = rollback.Ok
+                    ? "硬件已归零，但配置清除失败；已恢复上一组硬件值"
+                    : "硬件已归零，但配置清除失败；恢复上一组硬件值也未全部成功",
+                results,
+            });
+        }
+
+        Log($"[co-per-core/clear] 复位 {applied}/{results.Count} 核");
+        return Results.Json(new
+        {
+            ok = true,
+            applied,
+            total = results.Count,
+            persisted = true,
+            results,
+        });
+    }
+    catch (Exception ex)
+    {
+        Log($"[co-per-core/clear] ✗ {ex.Message}");
+        return Results.Json(new { ok = false, error = ex.Message });
+    }
+});
+
+// 只读探针：get-coper-options (RSMU 0xD5)，不写任何 CO 值
+app.MapPost("/api/smu/co-per-core/probe", (HardwareDetector detector) =>
+{
+    try
+    {
+        var platform = detector.Detect();
+        if (!platform.IsAmd)
+            return Results.Json(new { ok = false, error = "逐核心降压仅在 AMD 锐龙平台可用" });
+        var ctrl = _newSmu.Value;
+        if (ctrl == null)
+            return Results.Json(new { ok = false, error = "AMD SMU 控制器未初始化" });
+        var probe = ctrl.ProbePerCoreCO();
+        return Results.Json(new
+        {
+            ok = probe.Ok,
+            status = probe.Status,
+            mailbox = probe.Mailbox,
+            args = probe.Args,
+            error = probe.Error,
+        });
+    }
+    catch (Exception ex)
+    {
+        return Results.Json(new { ok = false, error = ex.Message });
+    }
+});
+
 app.MapGet("/api/smu/status", (HardwareDetector detector) =>
 {
     try
@@ -1953,7 +2442,8 @@ app.MapPost("/api/nvapi/overclock", (NvapiGpuController nv, NvapiOverclockReques
     Log($"[nvapi/overclock] ← core={req.CoreOffsetMhz}, mem={req.MemOffsetMhz}");
     if (!nv.IsAvailable) return Results.Json(new { ok = false, error = "NVAPI not available" });
     var rc = nv.SetP0Offset(req.CoreOffsetMhz, req.MemOffsetMhz);
-    SavePerfOverrides(o => { o.Nvapi.OcCoreOffsetMhz = req.CoreOffsetMhz; o.Nvapi.OcMemOffsetMhz = req.MemOffsetMhz; }, mode);
+    if (rc == 0)
+        SavePerfOverrides(o => { o.Nvapi.OcCoreOffsetMhz = req.CoreOffsetMhz; o.Nvapi.OcMemOffsetMhz = req.MemOffsetMhz; }, mode);
     return Results.Json(new { ok = rc == 0, rc });
 });
 
@@ -1963,7 +2453,8 @@ app.MapPost("/api/nvapi/power-limit", (NvapiGpuController nv, NvapiPowerLimitReq
     if (badMode != null) return badMode;
     if (!nv.IsAvailable) return Results.Json(new { ok = false, error = "NVAPI not available" });
     var rc = nv.SetPowerLimit((uint)(req.PowerW * 1000)); // W → mW
-    SavePerfOverrides(o => o.Nvapi.PowerLimitW = req.PowerW, mode);
+    if (rc == 0)
+        SavePerfOverrides(o => o.Nvapi.PowerLimitW = req.PowerW, mode);
     return Results.Json(new { ok = rc == 0, rc });
 });
 
@@ -1974,7 +2465,8 @@ app.MapPost("/api/nvapi/thermal-limit", (NvapiGpuController nv, NvapiThermalLimi
     Log($"[nvapi/thermal-limit] ← temp={req.TempC}°C");
     if (!nv.IsAvailable) return Results.Json(new { ok = false, error = "NVAPI not available" });
     var rc = nv.SetThermalLimit(req.TempC);
-    SavePerfOverrides(o => o.Nvapi.ThermalLimitC = req.TempC, mode);
+    if (rc == 0)
+        SavePerfOverrides(o => o.Nvapi.ThermalLimitC = req.TempC, mode);
     return Results.Json(new { ok = rc == 0, rc });
 });
 
@@ -2096,89 +2588,79 @@ app.MapGet("/api/overrides", () =>
 
 app.MapPost("/api/overrides/switch", async (SwitchModeRequest req) =>
 {
-    Log($"[overrides/switch] ← mode={req.Mode}");
-    SetCurrentMode(req.Mode);
-    // thermal 先：用唯一解包点把配置 id → 性能模式裸名，再下发 EC（用户配置也能正确下发生效散热模式）
-    ApplyThermalMode(ResolveConfigThermal(req.Mode));
-    await System.Threading.Tasks.Task.Delay(250); // 等 EC 完成模式预设加载（500→250，配合并行 after 缩短延迟）
-
-    var overrides = LoadPerfOverrides();
-    // 用户自建 profile: 从 ProfileService 加载配置（内置模式使用 overrides-{mode}.json）
-    var profileSvc = app.Services.GetRequiredService<ProfileService>();
-    var isBuiltin = IsBuiltinConfig(req.Mode);
-    if (!isBuiltin)
-    {
-        var profileData = profileSvc.GetById(req.Mode);
-        if (profileData.HasValue)
-        {
-            overrides = profileData.Value.Overrides;
-            // 同步写入 overrides-{id}.json，供 ParameterGuard 周期性重发
-            SavePerfOverrides(o => { o.Cpu = overrides.Cpu; o.Gpu = overrides.Gpu; o.Nvapi = overrides.Nvapi; o.Smu = overrides.Smu; o.Fan = overrides.Fan; o.PowerPlan = overrides.PowerPlan; }, req.Mode);
-            Log($"[overrides/switch] 加载用户 profile '{req.Mode}' 的配置");
-        }
-    }
-
-    // 非覆盖通道: 直接调用硬件控制器重置（绕过 SavePerfOverrides，避免并发模式切换写错文件）
-    var gpuCtrl = app.Services.GetRequiredService<GpuController>();
-    var nvCtrl = app.Services.GetRequiredService<NvapiGpuController>();
-    var cpuReset = app.Services.GetRequiredService<CpuPowerController>();
-
-    // 重置阶段并行化（与 RestoreComputeSettings 相同的通道独立性原则）：
-    //  GPU+nvapi 一组（共享 GPU），CPU powercfg+电源计划一组（都操作当前电源方案），互不依赖 → 并行。
-    var gpuResetTask = System.Threading.Tasks.Task.Run(() =>
-    {
-        // GPU 核心/显存时钟: 先清理再让 RestoreComputeSettings 重新应用
-        if (!overrides.Gpu.CoreFreqMhz.HasValue && !overrides.Gpu.FreqLocked.HasValue)
-        {
-            try { gpuCtrl.ResetGpuClocks(); } catch { }
-        }
-        if (!overrides.Gpu.MemFreqLevel.HasValue)
-        {
-            try { gpuCtrl.ResetMemoryClocks(); } catch { }
-        }
-        // NVAPI: 超频偏移和温度限制恢复默认
-        if (!overrides.Nvapi.OcCoreOffsetMhz.HasValue && !overrides.Nvapi.OcMemOffsetMhz.HasValue)
-        {
-            try { nvCtrl.SetP0Offset(0, 0); } catch { }
-        }
-        if (!overrides.Nvapi.ThermalLimitC.HasValue)
-        {
-            try { nvCtrl.SetThermalLimit(87); } catch { }
-        }
-    });
-
-    var cpuResetTask = System.Threading.Tasks.Task.Run(() =>
-    {
-        // CPU 功率配置: 无覆盖时恢复默认（写入当前配置，CurrentMode 已切换不受并发影响）
-        if (!overrides.Cpu.FreqLimitMhz.HasValue && !overrides.Cpu.TurboEnabled.HasValue && !overrides.Cpu.CoreLimitPercent.HasValue)
-        {
-            try { cpuReset.ApplyCpuAsync(0, true, 100).GetAwaiter().GetResult(); } catch { }
-            SavePerfOverrides(o =>
-            {
-                o.Cpu.FreqLimitMhz = null; o.Cpu.TurboEnabled = null; o.Cpu.CoreLimitPercent = null;
-            }, req.Mode);
-        }
-        // 电源计划: 无覆盖时恢复平衡
-        if (!overrides.PowerPlan.HasValue)
-        {
-            try { app.Services.GetRequiredService<HardwareAbstractionLayer>().PowerPlan = 0; } catch { }
-        }
-    });
-
-    await System.Threading.Tasks.Task.WhenAll(gpuResetTask, cpuResetTask);
-
-    // 应用新模式的全部覆盖设置（CPU/SMU/GPU/NVAPI/电源计划 + 风扇）
-    await RestoreAllPerfSettings("switch");
-
+    var overrides = await ApplyModeConfigAsync(req.Mode);
     return Results.Json(new { overrides });
 });
 
 app.MapPost("/api/overrides/sync", (SyncOverridesRequest req, ProfileService profileSvc) =>
 {
     Log($"[overrides/sync] ← mode={req.Mode}, clearing overrides");
-    try { profileSvc.ResetToDefaults(req.Mode); }
-    catch (Exception ex) { Log($"[overrides/sync] failed: {ex.Message}"); return Results.BadRequest(); }
-    return Results.Ok();
+    var existing = profileSvc.GetById(req.Mode);
+    bool hadPerCore = existing.HasValue && (existing.Value.Overrides.Smu.PerCoreCo?.Count ?? 0) > 0;
+    var previous = hadPerCore
+        ? SnapshotPerCoreCO(existing!.Value.Overrides.Smu.PerCoreCo)
+        : new List<PerCoreCoEntry>();
+
+    // 先复位硬件，失败时保留原配置，避免配置与 SMU 状态脱节。
+    if (hadPerCore)
+    {
+        var amdCtrl = _newSmu.Value;
+        if (amdCtrl == null)
+        {
+            return Results.Json(new
+            {
+                ok = false,
+                error = "AMD SMU 控制器未初始化；恢复默认已取消，逐核配置保持不变",
+            });
+        }
+
+        try
+        {
+            var rc = amdCtrl.ResetPerCoreCO();
+            int applied = rc.Count(r => r.Status == (byte)RyzenSmu.SmuStatus.Ok);
+            if (!AllPerCoreCOOk(rc, PerCoreCoTopology.CcdCount * PerCoreCoTopology.CoresPerCcd))
+            {
+                Log($"[overrides/sync] per-core CO 复位 {applied}/{rc.Count} 核，配置保持不变");
+                return Results.Json(new
+                {
+                    ok = false,
+                    applied,
+                    total = rc.Count,
+                    error = "逐核写 0 未全部成功；恢复默认已取消，配置保持不变",
+                    results = rc,
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"[overrides/sync] per-core CO reset: {ex.Message}");
+            return Results.Json(new { ok = false, error = $"逐核复位异常：{ex.Message}；恢复默认已取消" });
+        }
+    }
+
+    try
+    {
+        if (!profileSvc.ResetToDefaults(req.Mode))
+        {
+            if (hadPerCore)
+            {
+                var rollback = RollbackPerCoreCO(_newSmu.Value!, previous);
+                Log($"[overrides/sync] config not found; rollback={rollback.Target}/{rollback.Ok}");
+            }
+            return Results.Json(new { ok = false, error = "配置不存在，恢复默认失败" });
+        }
+    }
+    catch (Exception ex)
+    {
+        Log($"[overrides/sync] reset failed: {ex.Message}");
+        if (hadPerCore)
+        {
+            var rollback = RollbackPerCoreCO(_newSmu.Value!, previous);
+            Log($"[overrides/sync] config reset failed; rollback={rollback.Target}/{rollback.Ok}");
+        }
+        return Results.Json(new { ok = false, error = ex.Message });
+    }
+    return Results.Json(new { ok = true });
 });
 
 app.MapPost("/api/overrides/clear", async (ClearOverridesRequest req, ProfileService profileSvc,
@@ -2191,7 +2673,40 @@ app.MapPost("/api/overrides/clear", async (ClearOverridesRequest req, ProfileSer
         if (fields.Count == 0) return Results.Ok(new { ok = true });
         var mode = string.IsNullOrWhiteSpace(req.Mode) ? CurrentMode() : req.Mode;
 
-        SavePerfOverrides(o =>
+        var previousPerCore = fields.Contains("perCoreCo")
+            ? SnapshotPerCoreCO(ProfileLoadOverrides(mode).Smu.PerCoreCo)
+            : new List<PerCoreCoEntry>();
+        IReadOnlyList<PerCoreCoResult>? perCoreResetResults = null;
+        if (fields.Contains("perCoreCo"))
+        {
+            var amdCtrl = _newSmu.Value;
+            if (amdCtrl == null)
+            {
+                return Results.Json(new
+                {
+                    ok = false,
+                    error = "AMD SMU 控制器未初始化；逐核配置保持不变",
+                });
+            }
+
+            var rc = amdCtrl.ResetPerCoreCO();
+            int applied = rc.Count(r => r.Status == (byte)RyzenSmu.SmuStatus.Ok);
+            if (!AllPerCoreCOOk(rc, PerCoreCoTopology.CcdCount * PerCoreCoTopology.CoresPerCcd))
+            {
+                Log($"[overrides/clear] per-core CO 复位 {applied}/{rc.Count} 核，配置保持不变");
+                return Results.Json(new
+                {
+                    ok = false,
+                    applied,
+                    total = rc.Count,
+                    error = "逐核写 0 未全部成功；逐核配置保持不变，请重试",
+                    perCoreResults = rc,
+                });
+            }
+            perCoreResetResults = rc;
+        }
+
+        bool persisted = SavePerfOverrides(o =>
         {
             if (fields.Contains("cpuFreqLimitMhz")) o.Cpu.FreqLimitMhz = null;
             if (fields.Contains("cpuTurboDisabled")) o.Cpu.TurboEnabled = null;
@@ -2214,9 +2729,29 @@ app.MapPost("/api/overrides/clear", async (ClearOverridesRequest req, ProfileSer
             if (fields.Contains("cpuShortPptW")) o.Smu.ShortPowerLimitW = null;
             if (fields.Contains("cpuTempLimitC")) o.Smu.TempLimitC = null;
             if (fields.Contains("cpuVoltageOffset")) o.Smu.CoAll = null;
+            if (fields.Contains("perCoreCo")) o.Smu.PerCoreCo = null;
             if (fields.Contains("fanLargeRpmTarget")) o.Fan.LargeRpm = null;
             if (fields.Contains("fanSmallRpmTarget")) o.Fan.SmallRpm = null;
         }, mode);
+        if (!persisted)
+        {
+            if (perCoreResetResults != null)
+            {
+                var rollback = RollbackPerCoreCO(_newSmu.Value!, previousPerCore);
+                Log($"[overrides/clear] config save failed; per-core rollback={rollback.Target}/{rollback.Ok}");
+                return Results.Json(new
+                {
+                    ok = false,
+                    rollbackAttempted = true,
+                    rollbackOk = rollback.Ok,
+                    rollbackTarget = rollback.Target,
+                    error = rollback.Ok
+                        ? "配置清除失败；已恢复上一组逐核硬件值"
+                        : "配置清除失败；恢复上一组逐核硬件值也未全部成功",
+                });
+            }
+            return Results.Json(new { ok = false, error = "配置清除失败" });
+        }
 
         if (fields.Contains("cpuFreqLimitMhz"))
         {
@@ -2251,7 +2786,7 @@ app.MapPost("/api/overrides/clear", async (ClearOverridesRequest req, ProfileSer
             try { if (nv.IsAvailable) nv.SetThermalLimit(87); } catch (Exception ex) { Log($"[overrides/clear] NVAPI thermal reset: {ex.Message}"); }
         }
 
-        var smuCleared = fields.Overlaps(new[] { "cpuLongPptW", "cpuShortPptW", "cpuTempLimitC", "cpuVoltageOffset" });
+        var smuCleared = fields.Overlaps(new[] { "cpuLongPptW", "cpuShortPptW", "cpuTempLimitC", "cpuVoltageOffset", "perCoreCo" });
         if (smuCleared)
         {
             var thermalMode = mode;
@@ -2285,7 +2820,12 @@ app.MapPost("/api/overrides/clear", async (ClearOverridesRequest req, ProfileSer
             catch (Exception ex) { Log($"[overrides/clear] fan restore: {ex.Message}"); }
         }
 
-        return Results.Ok(new { ok = true, cleared = req.Fields });
+        return Results.Json(new
+        {
+            ok = true,
+            cleared = req.Fields,
+            perCoreResults = perCoreResetResults,
+        });
     }
     catch (Exception ex)
     {
@@ -2385,13 +2925,27 @@ app.MapPost("/api/notify", async (HttpContext ctx) =>
 // ---- 配置备份/恢复 ----
 var backupCategories = new Dictionary<string, string[]>
 {
-    ["config"] = new[] { "custom-params.json", "fan-curve.json", "gpu-mode.json", "profiles/.index.json" },
+    ["config"] = new[] { "custom-params.json", "fan-curve.json", "gpu-mode.json", "performance-overrides.json", "profiles/.index.json" },
     ["games"] = new[] { "game-profiles.json" },
     ["hotkeys"] = new[] { "hotkey-config.json", "hotkey-status.json" },
     ["appearance"] = new[] { "ui-state.json" },
-    ["background"] = new[] { "background-opts.json" },
+    ["background"] = new[] { "background-opts.json", "background.jpg" },
     ["autostart"] = new[] { "auto-start-opts.json" },
+    // 游戏封面图（含本地上传）——二进制，导出为 base64
+    ["covers"] = new[] { "covers/" },
+    // SteamGridDB API Key（凭据）——前端默认不勾选，仅自用备份时手动勾选
+    ["sgdbkey"] = new[] { "cover-opts.json" },
 };
+
+bool IsSafeBackupChild(string name, string directory, params string[] extensions)
+{
+    var normalized = name.Replace('\\', '/');
+    if (!normalized.StartsWith(directory + "/", StringComparison.OrdinalIgnoreCase)) return false;
+    var child = normalized[(directory.Length + 1)..];
+    if (child.Length == 0 || child.Contains('/') || child.Contains("..")) return false;
+    return extensions.Length == 0
+        || extensions.Contains(Path.GetExtension(child), StringComparer.OrdinalIgnoreCase);
+}
 
 HardwareSignatureDto CurrentHardwareSignature(HardwareDetector detector, HardwareAbstractionLayer hal)
 {
@@ -2417,6 +2971,13 @@ app.MapPost("/api/backup/export", async (HttpContext ctx, HardwareDetector detec
                     .ToArray()
                 : Array.Empty<string>();
 
+        string[] CoversFiles() =>
+            Directory.Exists(Path.Combine(configDir, "covers"))
+                ? Directory.GetFiles(Path.Combine(configDir, "covers"))
+                    .Select(p => "covers/" + Path.GetFileName(p))
+                    .ToArray()
+                : Array.Empty<string>();
+
         using var reader = new StreamReader(ctx.Request.Body);
         var opts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
         var req = JsonSerializer.Deserialize<BackupRequest>(await reader.ReadToEndAsync(), opts);
@@ -2426,13 +2987,24 @@ app.MapPost("/api/backup/export", async (HttpContext ctx, HardwareDetector detec
         {
             if (!backupCategories.TryGetValue(cat, out var files)) continue;
             if (cat == "config") files = files.Concat(ProfileFiles()).Distinct().ToArray();
+            if (cat == "covers") files = CoversFiles();
             var catData = new Dictionary<string, JsonElement>();
             foreach (var f in files)
             {
                 var filePath = Path.Combine(configDir, f);
                 if (!File.Exists(filePath)) continue;
-                var json = await File.ReadAllTextAsync(filePath);
-                catData[f] = JsonSerializer.Deserialize<JsonElement>(json);
+                var ext = Path.GetExtension(filePath).ToLowerInvariant();
+                if (ext is ".jpg" or ".jpeg" or ".png" or ".webp")
+                {
+                    // 二进制图片：base64 打进备份 JSON
+                    var b64 = Convert.ToBase64String(await File.ReadAllBytesAsync(filePath));
+                    catData[f] = JsonSerializer.Deserialize<JsonElement>(JsonSerializer.Serialize(new { __base64 = b64 }));
+                }
+                else
+                {
+                    var json = await File.ReadAllTextAsync(filePath);
+                    catData[f] = JsonSerializer.Deserialize<JsonElement>(json);
+                }
             }
             if (catData.Count > 0) result[cat] = catData;
         }
@@ -2450,7 +3022,8 @@ app.MapPost("/api/backup/export", async (HttpContext ctx, HardwareDetector detec
     catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
 });
 
-app.MapPost("/api/backup/import", async (HttpContext ctx, HardwareDetector detector, HardwareAbstractionLayer hal) =>
+app.MapPost("/api/backup/import", async (HttpContext ctx, HardwareDetector detector, HardwareAbstractionLayer hal,
+    ProfileService profileSvc, GameProfileService gameSvc) =>
 {
     try
     {
@@ -2488,34 +3061,51 @@ app.MapPost("/api/backup/import", async (HttpContext ctx, HardwareDetector detec
         {
             if (!backupCategories.TryGetValue(cat, out var files)) continue;
             if (!cats.TryGetProperty(cat, out var catFiles)) continue;
+            if (cat == "config")
+            {
+                var profileFiles = catFiles.EnumerateObject()
+                    .Select(p => p.Name.Replace('\\', '/'))
+                    .Where(name => IsSafeBackupChild(name, "profiles", ".json"));
+                files = files.Concat(profileFiles)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+            }
+            else if (cat == "covers")
+            {
+                files = catFiles.EnumerateObject()
+                    .Select(p => p.Name.Replace('\\', '/'))
+                    .Where(name => IsSafeBackupChild(name, "covers", ".jpg", ".jpeg", ".png", ".webp"))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+            }
             foreach (var f in files)
             {
                 if (!catFiles.TryGetProperty(f, out var content)) continue;
                 var filePath = Path.Combine(configDir, f);
                 Directory.CreateDirectory(Path.GetDirectoryName(filePath) ?? configDir);
+                // 二进制图片（备份条目形如 { "__base64": "..." }）→ 解码还原
+                if (content.ValueKind == JsonValueKind.Object &&
+                    content.TryGetProperty("__base64", out var b64) && b64.ValueKind == JsonValueKind.String)
+                {
+                    var tmpBin = filePath + ".tmp";
+                    await File.WriteAllBytesAsync(tmpBin, Convert.FromBase64String(b64.GetString() ?? ""));
+                    File.Move(tmpBin, filePath, overwrite: true);
+                    restored++;
+                    continue;
+                }
                 var tmpPath = filePath + ".tmp";
                 await File.WriteAllTextAsync(tmpPath, JsonSerializer.Serialize(content, new JsonSerializerOptions { WriteIndented = true }));
                 File.Move(tmpPath, filePath, overwrite: true);
                 restored++;
             }
         }
+
+        // 备份导入走的是直写磁盘，需要把进程内程序缓存清掉，
+        // 否则用户导入后 GET/PUT 可能仍命中旧 Profile/Index。
+        profileSvc.RefreshFromDisk();
+        gameSvc.RefreshFromDisk();
+
         return Results.Json(new { ok = true, restored });
-    }
-    catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
-});
-app.MapGet("/api/default-config", () =>
-{
-    return Results.Json(JsonRead<DefaultConfig>("dashboard-default.json", new DefaultConfig()));
-});
-app.MapPost("/api/default-config", async (HttpContext ctx) =>
-{
-    try
-    {
-        using var reader = new StreamReader(ctx.Request.Body);
-        var readOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
-        var body = JsonSerializer.Deserialize<DefaultConfig>(await reader.ReadToEndAsync(), readOpts);
-        JsonWrite("dashboard-default.json", body ?? new DefaultConfig());
-        return Results.Json(new { ok = true });
     }
     catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
 });
@@ -2636,6 +3226,10 @@ app.MapPost("/api/auto-start", async (HttpContext ctx) =>
             td.Settings.DisallowStartIfOnBatteries = false;
             td.Settings.StopIfGoingOnBatteries = false;
             td.Settings.DisallowStartOnRemoteAppSession = false;
+            // ExecutionTimeLimit 必须与安装器 (douzhanzhe-setup.iss) 的 PT0S 一致：
+            // TaskScheduler 库默认 72 小时，超时后任务计划程序会静默硬杀 shell
+            // （托盘消失、后端成孤儿进程）。置零 = 无运行时限。
+            td.Settings.ExecutionTimeLimit = TimeSpan.Zero;
             td.Triggers.Add(new LogonTrigger());
             td.Actions.Add(shellExe, minimized ? "--minimized" : "");
             ts.RootFolder.RegisterTaskDefinition("DouzhanzheControl", td);
@@ -2682,11 +3276,14 @@ app.MapGet("/api/background-opts", () =>
             var interval = root.TryGetProperty("interval", out var iv) && iv.ValueKind == JsonValueKind.String ? iv.GetString() ?? "1h" : "1h";
             var apiUrl = root.TryGetProperty("apiUrl", out var av) && av.ValueKind == JsonValueKind.String ? av.GetString() ?? "" : "";
             var hasImage = BgImageFiles().Length > 0;
-            return Results.Json(new { enabled, opacity, blur, maskColor, source, interval, apiUrl, hasImage });
+            var lastRotated = BackgroundRotationService.LastRotatedUtc.HasValue
+                ? (long)(BackgroundRotationService.LastRotatedUtc.Value - DateTime.UnixEpoch).TotalSeconds
+                : 0;
+            return Results.Json(new { enabled, opacity, blur, maskColor, source, interval, apiUrl, hasImage, lastRotated });
         }
-        return Results.Json(new { enabled = false, opacity = 50, blur = 45, maskColor = "black", source = "local", interval = "1h", apiUrl = "", hasImage = false });
+        return Results.Json(new { enabled = false, opacity = 50, blur = 45, maskColor = "black", source = "local", interval = "1h", apiUrl = "", hasImage = false, lastRotated = 0 });
     }
-    catch { return Results.Json(new { enabled = false, opacity = 50, blur = 45, maskColor = "black", source = "local", interval = "1h", apiUrl = "", hasImage = false }); }
+    catch { return Results.Json(new { enabled = false, opacity = 50, blur = 45, maskColor = "black", source = "local", interval = "1h", apiUrl = "", hasImage = false, lastRotated = 0 }); }
 });
 
 app.MapPost("/api/background-opts", async (HttpContext ctx) =>
@@ -2830,25 +3427,78 @@ app.MapDelete("/api/background", () =>
     catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
 });
 
+// 手动立即从网络接口拉取一张壁纸（设置页「立刻切换」按钮）
+app.MapPost("/api/background-rotate-now", async (HttpContext ctx) =>
+{
+    try
+    {
+        string? requestedUrl = null;
+        if (ctx.Request.ContentLength is > 0)
+        {
+            using var reader = new StreamReader(ctx.Request.Body);
+            var body = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(await reader.ReadToEndAsync());
+            if (body != null && body.TryGetValue("url", out var u) && u.ValueKind == JsonValueKind.String)
+                requestedUrl = u.GetString();
+        }
+
+        var bg = ctx.RequestServices.GetRequiredService<BackgroundRotationService>();
+        var result = await bg.RotateNowAsync(requestedUrl, ctx.RequestAborted);
+        if (result.StartsWith("ok:"))
+            return Results.Json(new { ok = true, url = result.Substring(3) });
+        return Results.Json(new { ok = false, error = result.Substring(6) });
+    }
+    catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }); }
+});
+
 // ---- 检查更新 (GitHub Releases API) ----
 var _updateHttpClient = new HttpClient();
 _updateHttpClient.Timeout = TimeSpan.FromSeconds(8);
 _updateHttpClient.DefaultRequestHeaders.UserAgent.ParseAdd("DouzhanzheConsole-UpdateChecker/1.0");
 
-// 版本号读取固定 version.txt（deploy.ps1 / build-installer.ps1 从 package.json 写入）
+// 版本号读取固定 version.txt（deploy.ps1 / build-installer.ps1 从 package.json 写入）。
+// 支持预发布后缀（如 2.0.1-pre.18）：System.Version 不认识 "-pre.N"，
+// 拆成「数字版本 + 预发布串」分别保存；比较用 CompareAppVersion（数字优先，SemVer 简化规则）。
 var _appVersion = "0.0.0";
+Version? _appVersionNum = null;
+string? _appPre = null;
 try
 {
     var versionFile = Path.Combine(AppContext.BaseDirectory, "version.txt");
     if (File.Exists(versionFile))
     {
         var text = File.ReadAllText(versionFile).Trim().TrimStart('v');
-        if (Version.TryParse(text, out var v))
-            _appVersion = v.ToString();
+        var dash = text.IndexOf('-');
+        var numPart = dash >= 0 ? text[..dash] : text;
+        if (Version.TryParse(numPart, out var v))
+        {
+            _appVersionNum = v;
+            _appPre = dash >= 0 ? text[(dash + 1)..] : null;
+            _appVersion = text; // 保留完整版本串（含预发布后缀）供前端展示
+        }
     }
 }
 catch { /* 读取失败时使用默认值 */ }
-Log($"Version: {_appVersion}");
+Log($"Version: {_appVersion} (numeric {_appVersionNum?.ToString() ?? "?"}, pre {_appPre ?? "-"})");
+
+// 版本比较：数字优先；数字相同按 SemVer 简化规则——无预发布 > 有预发布，
+// 两者都有预发布时按末尾数字比较（本项目约定 pre.N）
+static int CompareAppVersion(Version a, string? aPre, Version b, string? bPre)
+{
+    var c = a.CompareTo(b);
+    if (c != 0) return c;
+    if (aPre == null && bPre == null) return 0;
+    if (aPre == null) return 1;
+    if (bPre == null) return -1;
+
+    static string PreTail(string pre)
+    {
+        var digits = new string(pre.Reverse().TakeWhile(char.IsDigit).Reverse().ToArray());
+        return digits.Length == 0 ? "0" : digits;
+    }
+    if (int.TryParse(PreTail(aPre), out var an) && int.TryParse(PreTail(bPre), out var bn) && an != bn)
+        return an.CompareTo(bn);
+    return string.CompareOrdinal(aPre, bPre);
+}
 
 // build-info.json 由打包脚本生成：数字版本保持不变，commit 仅作展示/追溯
 var _buildLabel = "";
@@ -2872,89 +3522,79 @@ app.MapGet("/api/update/check", async () =>
 {
     try
     {
-        var CurrentVersion = _appVersion;
+        // 拉全部 release（含预发布、排除草稿——/releases/latest 会跳过预发布），
+        // 取版本最高的一个再与当前比较：pre.N 安装版才能感知 pre.N+1
         var res = await _updateHttpClient.GetAsync(
-            "https://api.github.com/repos/KanzakiK/DOUZHANZHE-Control/releases/latest");
+            "https://api.github.com/repos/KanzakiK/DOUZHANZHE-Control/releases?per_page=30");
 
         // 无 release (404) 或网络故障 → 视为无更新
         if (!res.IsSuccessStatusCode)
-            return Results.Json(new { available = false, currentVersion = CurrentVersion,
+            return Results.Json(new { available = false, currentVersion = _appVersion,
                 reason = "无法获取发布信息" });
 
         var json = await res.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(json);
-        var root = doc.RootElement;
+        if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            return Results.Json(new { available = false, currentVersion = _appVersion,
+                reason = "发布数据格式异常" });
 
-        var tag = root.GetProperty("tag_name").GetString() ?? "";
-        var latestVersion = tag.TrimStart('v');
-        var body = root.TryGetProperty("body", out var b) ? b.GetString() : null;
-        var publishedAt = root.TryGetProperty("published_at", out var p) ? p.GetString() : null;
-        var htmlUrl = root.TryGetProperty("html_url", out var u) ? u.GetString() : null;
-        string? downloadUrl = null;
-        if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
+        // 在全部 release 中取版本最高的一条（含其 body/发布时间/资产）
+        string? bestTag = null, bestBody = null, bestPublished = null, bestUrl = null, bestDl = null, bestPre = null;
+        Version? bestNum = null;
+        foreach (var rel in doc.RootElement.EnumerateArray())
         {
-            foreach (var asset in assets.EnumerateArray())
+            if (rel.TryGetProperty("draft", out var dr) && dr.ValueKind == JsonValueKind.True) continue;
+            var tag = rel.TryGetProperty("tag_name", out var tg) ? tg.GetString() ?? "" : "";
+            var dash = tag.IndexOf('-');
+            var numPart = dash >= 0 ? tag[..dash] : tag;
+            if (!Version.TryParse(numPart.TrimStart('v'), out var num)) continue;
+
+            string? pre = dash >= 0 ? tag[(dash + 1)..] : null;
+            if (bestNum == null || CompareAppVersion(num, pre, bestNum, bestPre) > 0)
             {
-                if (asset.TryGetProperty("browser_download_url", out var du) &&
-                    du.ValueKind == JsonValueKind.String &&
-                    !string.IsNullOrWhiteSpace(du.GetString()))
+                bestNum = num; bestPre = pre; bestTag = tag;
+                bestBody = rel.TryGetProperty("body", out var b) ? b.GetString() : null;
+                bestPublished = rel.TryGetProperty("published_at", out var p) ? p.GetString() : null;
+                bestUrl = rel.TryGetProperty("html_url", out var u) ? u.GetString() : null;
+                bestDl = null;
+                if (rel.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
                 {
-                    var candidate = du.GetString();
-                    downloadUrl = candidate;
-                    if (Uri.TryCreate(candidate, UriKind.Absolute, out var assetUri) &&
-                        Path.GetExtension(assetUri.AbsolutePath).Equals(".exe", StringComparison.OrdinalIgnoreCase))
+                    foreach (var asset in assets.EnumerateArray())
                     {
-                        break;
+                        if (asset.TryGetProperty("browser_download_url", out var du) &&
+                            du.ValueKind == JsonValueKind.String &&
+                            !string.IsNullOrWhiteSpace(du.GetString()))
+                        {
+                            var candidate = du.GetString();
+                            bestDl = candidate;
+                            if (Uri.TryCreate(candidate, UriKind.Absolute, out var assetUri) &&
+                                Path.GetExtension(assetUri.AbsolutePath).Equals(".exe", StringComparison.OrdinalIgnoreCase))
+                            {
+                                break;
+                            }
+                        }
                     }
                 }
             }
         }
 
-        static bool TryParseSemVer(string raw, out Version ver, out string prerelease)
-        {
-            ver = new Version(0, 0);
-            prerelease = "";
-            if (string.IsNullOrWhiteSpace(raw)) return false;
-            raw = raw.Trim().TrimStart('v', 'V');
-            var parts = raw.Split('-', 2);
-            var numPart = parts[0];
-            prerelease = parts.Length > 1 ? parts[1] : "";
-            if (!numPart.Contains('.')) numPart += ".0.0";
-            else if (numPart.IndexOf('.') == numPart.LastIndexOf('.')) numPart += ".0";
-            return Version.TryParse(numPart, out ver!);
-        }
+        if (bestNum == null)
+            return Results.Json(new { available = false, currentVersion = _appVersion,
+                reason = "仓库暂无发布版本" });
 
-        var isNewer = false;
-        if (TryParseSemVer(latestVersion, out var latest, out var latestPre) &&
-            TryParseSemVer(CurrentVersion, out var current, out var currentPre))
-        {
-            if (latest > current)
-            {
-                isNewer = true;
-            }
-            else if (latest == current)
-            {
-                // 主版本相同时，正式版高于预发布版（例如 2.0.1 > 2.0.1-memory-fix.9）
-                if (string.IsNullOrEmpty(latestPre) && !string.IsNullOrEmpty(currentPre))
-                {
-                    isNewer = true;
-                }
-                else if (!string.IsNullOrEmpty(latestPre) && !string.IsNullOrEmpty(currentPre))
-                {
-                    isNewer = string.Compare(latestPre, currentPre, StringComparison.OrdinalIgnoreCase) > 0;
-                }
-            }
-        }
+        // 当前版本解析失败（version.txt 缺失/损坏）→ 视为 0.0.0，任何发布都算可更新
+        var curNum = _appVersionNum ?? new Version(0, 0, 0);
+        var isNewer = CompareAppVersion(bestNum, bestPre, curNum, _appPre) > 0;
 
         return Results.Json(new
         {
             available = isNewer,
-            currentVersion = CurrentVersion,
-            latestVersion,
-            body,
-            publishedAt,
-            url = htmlUrl,
-            downloadUrl
+            currentVersion = _appVersion,
+            latestVersion = bestTag?.TrimStart('v'),
+            body = bestBody,
+            publishedAt = bestPublished,
+            url = bestUrl,
+            downloadUrl = bestDl
         });
     }
     catch (Exception ex)
@@ -3076,13 +3716,34 @@ app.MapPost("/api/osd/show", (OsdShowRequest req, OsdService osd) =>
 });
 
 // ---- Game Profiles API ----
-app.MapGet("/api/game-profiles", (GameProfileService svc) =>
+app.MapGet("/api/game-profiles", (GameProfileService svc, GameCoverService covers) =>
 {
+    var profiles = svc.GetAll().Select(p =>
+    {
+        var hasCover = covers.HasCover(p.Id);
+        var exeMissing = !string.IsNullOrEmpty(p.ExePath) && !File.Exists(p.ExePath);
+        return new
+        {
+            p.Id,
+            p.Name,
+            p.ExePath,
+            p.ExeName,
+            p.TargetMode,
+            p.Enabled,
+            p.Source,
+            p.StoreAppId,
+            p.SgdbGameId,
+            hasCover,
+            exeMissing,
+            // ?v=封面文件时间戳: 换图后前端 URL 变化自动破缓存
+            coverUrl = hasCover ? $"/api/game-covers/{p.Id}/image?v={covers.GetCoverVer(p.Id)}" : null
+        };
+    }).ToList();
     return Results.Json(new
     {
         enabled = svc.Enabled,
         defaultMode = svc.DefaultMode,
-        profiles = svc.GetAll()
+        profiles
     });
 });
 
@@ -3097,7 +3758,9 @@ app.MapPost("/api/game-profiles", (GameProfileRequest req, GameProfileService sv
             ExeName = req.ExeName ?? Path.GetFileName(req.ExePath ?? ""),
             TargetMode = req.TargetMode ?? svc.DefaultMode,
             Enabled = req.Enabled ?? true,
-            Source = req.Source ?? "manual"
+            Source = req.Source ?? "manual",
+            StoreAppId = req.StoreAppId ?? "",
+            SgdbGameId = req.SgdbGameId ?? ""
         };
         var created = svc.Add(profile);
         return Results.Created($"/api/game-profiles/{created.Id}", created);
@@ -3124,7 +3787,9 @@ app.MapPut("/api/game-profiles/{id}", (string id, GameProfileRequest req, GamePr
             ExeName = req.ExeName ?? existing.ExeName,
             TargetMode = req.TargetMode ?? existing.TargetMode,
             Enabled = req.Enabled ?? existing.Enabled,
-            Source = req.Source ?? existing.Source
+            Source = req.Source ?? existing.Source,
+            StoreAppId = req.StoreAppId ?? existing.StoreAppId,
+            SgdbGameId = req.SgdbGameId ?? existing.SgdbGameId
         });
         return Results.Ok(updated);
     }
@@ -3134,13 +3799,15 @@ app.MapPut("/api/game-profiles/{id}", (string id, GameProfileRequest req, GamePr
     }
 });
 
-app.MapDelete("/api/game-profiles/{id}", (string id, GameProfileService svc) =>
+app.MapDelete("/api/game-profiles/{id}", (string id, GameProfileService svc, GameCoverService covers) =>
 {
     svc.Delete(id);
+    covers.DeleteCover(id); // 同步清理封面文件（含其它扩展名残留）
     return Results.Ok();
 });
 
-app.MapPost("/api/game-profiles/{id}/launch", (string id, GameProfileService svc) =>
+app.MapPost("/api/game-profiles/{id}/launch", (
+    string id, GameProfileService svc, ProcessMonitorService monitor) =>
 {
     var profile = svc.GetById(id);
     if (profile == null)
@@ -3156,7 +3823,9 @@ app.MapPost("/api/game-profiles/{id}/launch", (string id, GameProfileService svc
             WorkingDirectory = Path.GetDirectoryName(profile.ExePath) ?? "",
             UseShellExecute = true,
         };
-        Process.Start(psi);
+        using var proc = Process.Start(psi);
+        if (proc != null)
+            monitor.RegisterRoot(profile, proc.Id, proc.ProcessName);
         Log($"[game-profiles/launch] {profile.Name} → {profile.ExePath}");
         return Results.Ok(new { ok = true });
     }
@@ -3214,40 +3883,193 @@ app.MapGet("/api/game-profiles/scan", (GameProfileService profiles) =>
 });
 
 // 批量添加游戏
-app.MapPost("/api/game-profiles/batch", async (HttpRequest req, GameProfileService profiles) =>
+app.MapPost("/api/game-profiles/batch", async (HttpRequest req, GameProfileService profiles, GameCoverService covers) =>
 {
     var body = await req.ReadFromJsonAsync<JsonElement>();
     if (!body.TryGetProperty("games", out var games) || games.ValueKind != JsonValueKind.Array)
         return Results.BadRequest(new { error = "games array required" });
 
     int added = 0;
+    var addedIds = new List<string>();
     foreach (var g in games.EnumerateArray())
     {
         var name = g.TryGetProperty("name", out var n) ? n.GetString() : null;
         var exePath = g.TryGetProperty("exePath", out var ep) ? ep.GetString() : null;
-        var targetMode = g.TryGetProperty("targetMode", out var tm) ? tm.GetString() : "gaming";
-        var source = g.TryGetProperty("source", out var src) ? src.GetString() : "scan";
+        var targetMode = g.TryGetProperty("targetMode", out var tm) ? tm.GetString() ?? "gaming" : "gaming";
+        var source = g.TryGetProperty("source", out var src) ? src.GetString() ?? "scan" : "scan";
+        var appId = g.TryGetProperty("appId", out var aid) ? aid.GetString() ?? "" : "";
 
         if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(exePath)) continue;
 
         var exeName = Path.GetFileName(exePath);
         try
         {
-            profiles.Add(new GameProfile
+            var created = profiles.Add(new GameProfile
             {
                 Name = name,
                 ExeName = exeName,
                 ExePath = exePath,
                 TargetMode = targetMode,
                 Source = source,
-                Enabled = true
+                Enabled = true,
+                StoreAppId = appId
             });
             added++;
+            addedIds.Add(created.Id);
         }
         catch { }
     }
 
-    return Results.Ok(new { added });
+    // 自动获取封面: 后台队列抓取, 不阻塞导入响应; 已有封面/已在队列的自动跳过
+    int coverQueued = 0;
+    var autoCover = body.TryGetProperty("autoCover", out var ac) && ac.ValueKind == JsonValueKind.True;
+    if (autoCover && addedIds.Count > 0)
+        coverQueued = covers.Enqueue(addedIds, force: false);
+
+    return Results.Ok(new { added, coverQueued });
+});
+
+
+// ---- Game Covers API ----
+// 封面图片（?v= 由前端携带, 内容变化时 URL 随之变化, 可长缓存）
+app.MapGet("/api/game-covers/{id}/image", async (string id, HttpContext ctx, GameCoverService covers) =>
+{
+    var path = covers.FindCoverFile(id);
+    if (path == null) return Results.NotFound();
+
+    var ext = Path.GetExtension(path).ToLowerInvariant();
+    var contentType = ext switch
+    {
+        ".png" => "image/png",
+        ".webp" => "image/webp",
+        _ => "image/jpeg"
+    };
+    ctx.Response.Headers["Cache-Control"] = "public, max-age=604800"; // 7 天, 靠 ?v= 破缓存
+
+    var bytes = await File.ReadAllBytesAsync(path);
+    return Results.File(bytes, contentType);
+});
+
+// 上传本地图片（base64 dataUrl, ≤8MB）
+app.MapPost("/api/game-covers/{id}/image", async (string id, HttpRequest req, GameProfileService profiles, GameCoverService covers) =>
+{
+    var body = await req.ReadFromJsonAsync<JsonElement>();
+    var dataUrl = body.TryGetProperty("dataUrl", out var d) ? d.GetString() : null;
+    if (string.IsNullOrEmpty(dataUrl))
+        return Results.BadRequest(new { error = "dataUrl required" });
+    if (profiles.GetById(id) == null)
+        return Results.NotFound(new { error = "规则不存在" });
+
+    var err = covers.UploadFromBase64(id, dataUrl);
+    if (err != null) return Results.BadRequest(new { error = err });
+    return Results.Ok(new { ok = true, coverVer = covers.GetCoverVer(id) });
+});
+
+// 恢复默认（删除封面文件, 回到首字母占位）
+app.MapDelete("/api/game-covers/{id}/image", (string id, GameCoverService covers) =>
+{
+    covers.DeleteCover(id);
+    return Results.Ok(new { ok = true });
+});
+
+// 手动入队抓取（编辑弹窗单发 / 指定集合）
+app.MapPost("/api/game-covers/fetch", async (HttpRequest req, GameCoverService covers) =>
+{
+    var body = await req.ReadFromJsonAsync<JsonElement>();
+    var ids = new List<string>();
+    if (body.TryGetProperty("profileIds", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        foreach (var e in arr.EnumerateArray())
+        {
+            var s = e.GetString();
+            if (!string.IsNullOrEmpty(s)) ids.Add(s);
+        }
+    var force = body.TryGetProperty("force", out var f) && f.ValueKind == JsonValueKind.True;
+    return Results.Ok(new { queued = covers.Enqueue(ids, force) });
+});
+
+// 一键补齐: 所有缺封面的非手动来源游戏入队（manual 防名称误配, 走编辑弹窗人工确认）;
+// 游戏文件已不存在的失效规则自动跳过并单独回报
+app.MapPost("/api/game-covers/fetch-missing", (GameProfileService profiles, GameCoverService covers) =>
+{
+    int skippedDead = 0;
+    var ids = new List<string>();
+    foreach (var p in profiles.GetAll())
+    {
+        if (p.Source == "manual") continue;
+        if (!string.IsNullOrEmpty(p.ExePath) && !File.Exists(p.ExePath)) { skippedDead++; continue; }
+        ids.Add(p.Id);
+    }
+    return Results.Ok(new { queued = covers.Enqueue(ids, force: false), skippedDead });
+});
+
+// 抓取进度（前端 1.5s 轮询）
+app.MapGet("/api/game-covers/progress", (GameCoverService covers) =>
+{
+    return Results.Json(covers.GetProgress());
+});
+
+// SGDB 候选游戏搜索代理（Key 不下发前端）
+app.MapGet("/api/game-covers/search", async (string term, GameCoverService covers) =>
+{
+    if (string.IsNullOrWhiteSpace(term))
+        return Results.BadRequest(new { error = "term required" });
+    if (!covers.HasKey)
+        return Results.BadRequest(new { error = "未配置 SteamGridDB API Key" });
+    var (data, err) = await covers.SearchGamesAsync(term);
+    if (err != null) return Results.Json(new { error = err }, statusCode: 502);
+    return Results.Json(new { data });
+});
+
+// SGDB 候选封面列表代理（缩略图选择用）；steamAppId=按 Steam AppID 精确查询（绕过名称搜索）
+app.MapGet("/api/game-covers/candidates", async (string? gameId, string? steamAppId, GameCoverService covers) =>
+{
+    if (!string.IsNullOrWhiteSpace(steamAppId))
+    {
+        var appId = GameCoverService.ExtractSteamAppId(steamAppId);
+        if (appId == null)
+            return Results.BadRequest(new { error = "无法解析 AppID——支持纯数字或 Steam 商店链接（store.steampowered.com/app/...）" });
+        if (!covers.HasKey)
+            return Results.BadRequest(new { error = "未配置 SteamGridDB API Key" });
+        var (d, e) = await covers.GetCandidatesBySteamAppIdAsync(steamAppId);
+        if (e != null) return Results.Json(new { error = e }, statusCode: 502);
+        return Results.Json(new { data = d });
+    }
+    if (string.IsNullOrWhiteSpace(gameId))
+        return Results.BadRequest(new { error = "gameId or steamAppId required" });
+    if (!covers.HasKey)
+        return Results.BadRequest(new { error = "未配置 SteamGridDB API Key" });
+    var (data, err) = await covers.GetCandidatesAsync(gameId);
+    if (err != null) return Results.Json(new { error = err }, statusCode: 502);
+    return Results.Json(new { data });
+});
+
+// 采用用户选定的候选图（仅允许 https + *.steamgriddb.com, 防 SSRF）
+app.MapPost("/api/game-covers/{id}/select", async (string id, HttpRequest req, GameProfileService profiles, GameCoverService covers) =>
+{
+    var body = await req.ReadFromJsonAsync<JsonElement>();
+    var url = body.TryGetProperty("url", out var u) ? u.GetString() : null;
+    if (string.IsNullOrEmpty(url))
+        return Results.BadRequest(new { error = "url required" });
+    if (profiles.GetById(id) == null)
+        return Results.NotFound(new { error = "规则不存在" });
+
+    var err = await covers.DownloadFromUrlAsync(id, url);
+    if (err != null) return Results.BadRequest(new { error = err });
+    return Results.Ok(new { ok = true, coverVer = covers.GetCoverVer(id) });
+});
+
+// SGDB Key 设置（只回 hasKey, 不回明文）
+app.MapGet("/api/game-covers/opts", (GameCoverService covers) =>
+{
+    return Results.Ok(new { hasKey = covers.HasKey });
+});
+
+app.MapPut("/api/game-covers/opts", async (HttpRequest req, GameCoverService covers) =>
+{
+    var body = await req.ReadFromJsonAsync<JsonElement>();
+    var key = body.TryGetProperty("sgdbKey", out var k) ? k.GetString() : null;
+    covers.SetSgdbKey(key ?? "");
+    return Results.Ok(new { ok = true, hasKey = covers.HasKey });
 });
 
 
@@ -3310,6 +4132,7 @@ bool HasAnyOverride(PerformanceOverrides o)
        || o.Gpu.CoreFreqMhz != null || o.Gpu.FreqLocked != null || o.Gpu.MemFreqLevel != null
        || o.Nvapi.OcCoreOffsetMhz != null || o.Nvapi.OcMemOffsetMhz != null || o.Nvapi.PowerLimitW != null || o.Nvapi.ThermalLimitC != null
        || o.Smu.StapmLimitW != null || o.Smu.ShortPowerLimitW != null || o.Smu.TempLimitC != null || o.Smu.CoAll != null
+       || (o.Smu.PerCoreCo != null && o.Smu.PerCoreCo.Count > 0)
        || o.Fan.LargeRpm != null || o.Fan.SmallRpm != null;
 
 MigrateLegacyOverrides(configDir, profileSvc);
@@ -3435,6 +4258,12 @@ app.MapPost("/api/profiles/{id}/thermal-mode", async (string id, HttpContext ctx
 // ---- SPA fallback (必须在所有 API 路由之后) ----
 app.MapFallbackToFile("index.html");
 
+// ---- 端口就绪时刻（Shell 的就绪检测依赖端口可连，此处用于诊断）----
+app.Lifetime.ApplicationStarted.Register(() =>
+{
+    Log($"[Startup] 端口 3100 已监听 (启动耗时 {(DateTime.UtcNow - _procStartUtc).TotalMilliseconds:F0} ms)");
+});
+
 // ---- Start server & 硬件退出保护 ----
 int _cleanupDone = 0;
 void CleanupHardwareOnExit()
@@ -3459,10 +4288,9 @@ void CleanupHardwareOnExit()
 }
 AppDomain.CurrentDomain.ProcessExit += (_, _) => CleanupHardwareOnExit();
 app.Lifetime.ApplicationStopping.Register(CleanupHardwareOnExit);
-
 try
 {
-    Log("Starting server");
+    Log($"Starting server (启动耗时 {(DateTime.UtcNow - _procStartUtc).TotalMilliseconds:F0} ms)");
     app.Run();
 }
 catch (Exception ex)
@@ -3488,6 +4316,10 @@ record ControlRequest(
 );
 record OsdShowRequest([property: JsonPropertyName("text")] string Text);
 record SmuSetRequest(string Parameter, int ValueM);
+// ---- AMD 逐核 Curve Optimizer 请求模型 ----
+public record PerCoreCoApplyRequest(
+    [property: JsonPropertyName("offsets")] List<PerCoreCoEntry>? Offsets
+);
 public record FanSetRequest(
     [property: System.Text.Json.Serialization.JsonPropertyName("largeRpm")] int? LargeRpm,
     [property: System.Text.Json.Serialization.JsonPropertyName("smallRpm")] int? SmallRpm
@@ -3526,12 +4358,6 @@ public record UiState(string? Theme, string? AccentColor)
     public UiState() : this((string?)null, (string?)null) { }
     public string Theme { get; init; } = Theme ?? "dark";
     public string AccentColor { get; init; } = AccentColor ?? "#4cc2ff";
-}
-public record DefaultConfig(string[]? Order, string[]? Hidden)
-{
-    public DefaultConfig() : this(null, null) { }
-    public string[] Order { get; init; } = Order ?? Array.Empty<string>();
-    public string[] Hidden { get; init; } = Hidden ?? Array.Empty<string>();
 }
 
 // ---- Fan Curve 请求模型 ----

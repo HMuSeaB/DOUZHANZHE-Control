@@ -2,6 +2,8 @@
 
   <PropertyGroup>
     <TargetFramework>net8.0-windows</TargetFramework>
+    <!-- WinExe：无控制台窗口。安装器调用本程序做静默维护时不会闪黑框 -->
+    <OutputType>WinExe</OutputType>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <ServerGarbageCollection>false</ServerGarbageCollection>
@@ -12,10 +14,6 @@
     <UseWindowsForms>true</UseWindowsForms>
     <SatelliteResourceLanguages>zh-CN</SatelliteResourceLanguages>
   </PropertyGroup>
-
-  <ItemGroup>
-    <PackageReference Include="Microsoft.Win32.SystemEvents" Version="8.0.0" />
-  </ItemGroup>
 
   <ItemGroup>
     <Content Update="appsettings.Development.json" CopyToPublishDirectory="Never" />
@@ -30,10 +28,17 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="Microsoft.Win32.SystemEvents" Version="8.0.0" />
     <PackageReference Include="System.Management" Version="8.0.0" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="TaskScheduler" Version="2.12.2" />
   </ItemGroup>
+
+  <ItemGroup>
+    <!-- 共用：区分正式安装版 / 开发实例（日志隔离、互斥检测） -->
+    <Compile Include="..\shared\InstanceIdentity.cs" Link="InstanceIdentity.cs" />
+  </ItemGroup>
+
 </Project>

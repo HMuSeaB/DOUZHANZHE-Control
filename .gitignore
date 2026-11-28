@@ -88,6 +88,9 @@ server/config/last-mode.json
 server/config/legacy-migration-done.json
 server/config/window-state.json
 server/config/permission.json
+# 游戏封面：SGDB Key（隐私）与每机用户数据
+server/config/cover-opts.json
+server/config/covers/
 server/config/profiles/
 server/config/overrides-*.json
 
@@ -198,3 +201,6 @@ tools/crash/*.reg
 tools/crash/dumps/
 tools/crash/out/
 tools/crash/analyze/pe_sizes*.json
+
+# Local install/lifecycle test artifacts and backups
+/output/

@@ -116,6 +116,8 @@ public sealed class GameProfileService
             profile.TargetMode = updated.TargetMode;
             profile.Enabled = updated.Enabled;
             profile.Source = updated.Source;
+            profile.StoreAppId = updated.StoreAppId;
+            profile.SgdbGameId = updated.SgdbGameId;
 
             Save();
             return profile;
@@ -142,6 +144,40 @@ public sealed class GameProfileService
             if (enabled.HasValue) _data.Enabled = enabled.Value;
             if (!string.IsNullOrEmpty(defaultMode)) _data.DefaultMode = defaultMode;
             Save();
+        }
+    }
+
+    /// <summary>备份导入等外部写盘后显式重读全量数据，避免旧缓存继续用。</summary>
+    public void RefreshFromDisk()
+    {
+        lock (_lock) Load();
+    }
+
+    /// <summary>
+    /// 封面相关元数据更新（封面服务专用）：
+    /// SgdbGameId = SGDB 名称搜索匹配缓存；StoreAppId = 商店 AppID 存量回填。
+    /// 找不到 profile（可能已被删除）时静默返回 false。
+    /// </summary>
+    public bool UpdateCoverMeta(string id, string? sgdbGameId = null, string? storeAppId = null)
+    {
+        lock (_lock)
+        {
+            var profile = _data.Profiles.FirstOrDefault(p => p.Id == id);
+            if (profile == null) return false;
+
+            var changed = false;
+            if (sgdbGameId != null && profile.SgdbGameId != sgdbGameId)
+            {
+                profile.SgdbGameId = sgdbGameId;
+                changed = true;
+            }
+            if (storeAppId != null && profile.StoreAppId != storeAppId)
+            {
+                profile.StoreAppId = storeAppId;
+                changed = true;
+            }
+            if (changed) Save();
+            return changed;
         }
     }
 
@@ -202,6 +238,10 @@ public class GameProfile
     public string TargetMode { get; set; } = "cfg-gaming";
     public bool Enabled { get; set; } = true;
     public string Source { get; set; } = "manual"; // manual, steam, epic
+    // 封面相关：steam=Steam AppID / epic=CatalogItemId（存量数据由封面服务启动时反查回填）
+    public string StoreAppId { get; set; } = "";
+    // SteamGridDB 名称搜索匹配结果缓存（成功匹配后写回，二次抓取不再搜索）
+    public string SgdbGameId { get; set; } = "";
 }
 
 public class GameProfilesData
@@ -219,6 +259,8 @@ public record GameProfileRequest(
     string? ExeName,
     string? TargetMode,
     bool? Enabled,
-    string? Source);
+    string? Source,
+    string? StoreAppId = null,
+    string? SgdbGameId = null);
 
 public record GameConfigRequest(bool? Enabled, string? DefaultMode);

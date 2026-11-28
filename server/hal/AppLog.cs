@@ -16,6 +16,7 @@ public static class AppLog
 {
     private static readonly object _lock = new();
     private static string _logDir = "";
+    private static string _logName = "app";
     private static string _logFile = "";
     private static long _size;
     private static volatile bool _initialized;
@@ -26,13 +27,17 @@ public static class AppLog
     /// 初始化日志目录。必须在所有 AppLog.Write 之前调用。
     /// 建议位置: Program.cs 启动流程最前面（服务注册之前）。
     /// </summary>
-    public static void Init(string logDir)
+    /// <param name="logDir">日志目录</param>
+    /// <param name="fileSuffix">日志文件名后缀。正式安装版传空（app.log）；
+    /// 开发实例传 "-dev"（app-dev.log）—— 开发/正式必须分文件写，否则两边日志互相覆盖。</param>
+    public static void Init(string logDir, string fileSuffix = "")
     {
         lock (_lock)
         {
             _logDir = logDir;
             Directory.CreateDirectory(logDir);
-            _logFile = Path.Combine(logDir, "app.log");
+            _logName = $"app{fileSuffix}";
+            _logFile = Path.Combine(logDir, $"{_logName}.log");
             _size = File.Exists(_logFile) ? new FileInfo(_logFile).Length : 0;
             _initialized = true;
         }
@@ -57,8 +62,16 @@ public static class AppLog
             try
             {
                 if (_size > MaxSize) Rotate();
-                File.AppendAllText(_logFile, line);
-                _size += line.Length;
+                // ★ 必须 FileShare.ReadWrite：File.AppendAllText 用的是 FileShare.Read，
+                //   会排斥其它进程写入 —— 安装版实例在写日志时，第二个实例（开发实例/维护助手）
+                //   的日志会被静默吞掉并降级到控制台，导致"日志凭空消失"。
+                using (var fs = new FileStream(_logFile, FileMode.Append, FileAccess.Write,
+                                                FileShare.ReadWrite | FileShare.Delete))
+                using (var sw = new StreamWriter(fs, new System.Text.UTF8Encoding(false)))
+                {
+                    sw.Write(line);
+                }
+                _size += System.Text.Encoding.UTF8.GetByteCount(line);
             }
             catch
             {
@@ -77,11 +90,11 @@ public static class AppLog
         {
             for (int i = KeepFiles - 1; i > 0; i--)
             {
-                var src = Path.Combine(_logDir, $"app.log.{i}");
-                var dst = Path.Combine(_logDir, $"app.log.{i + 1}");
+                var src = Path.Combine(_logDir, $"{_logName}.log.{i}");
+                var dst = Path.Combine(_logDir, $"{_logName}.log.{i + 1}");
                 if (File.Exists(src)) File.Move(src, dst, overwrite: true);
             }
-            File.Move(_logFile, Path.Combine(_logDir, "app.log.1"), overwrite: true);
+            File.Move(_logFile, Path.Combine(_logDir, $"{_logName}.log.1"), overwrite: true);
             _size = 0;
         }
         catch (Exception ex)

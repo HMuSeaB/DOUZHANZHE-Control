@@ -268,50 +268,77 @@ end;
 // ----------------------------------------------------------
 function CreateAutoStartTask(): Boolean;
 var
-  XmlPath: String;
-  AppPath: String;
-  TaskXml: String;
+  HelperPath: String;
   ResultCode: Integer;
 begin
   Result := False;
-  AppPath := ExpandConstant('{app}\{#MyAppExeName}');
-  XmlPath := ExpandConstant('{tmp}\douzhanzhe_task.xml');
-
-  // 构建 Task Scheduler XML（双单引号 '' 在 Pascal 字符串中表示一个单引号）
-  TaskXml := '<?xml version="1.0" encoding="UTF-16"?>' + #13#10 +
-    '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">' + #13#10 +
-    '  <Triggers>' + #13#10 +
-    '    <LogonTrigger><Enabled>true</Enabled></LogonTrigger>' + #13#10 +
-    '  </Triggers>' + #13#10 +
-    '  <Settings>' + #13#10 +
-    '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>' + #13#10 +
-    '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>' + #13#10 +
-    '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>' + #13#10 +
-    '  </Settings>' + #13#10 +
-    '  <Actions Context="Author">' + #13#10 +
-    '    <Exec>' + #13#10 +
-    '      <Command>"' + AppPath + '"</Command>' + #13#10 +
-    '      <Arguments>--minimized</Arguments>' + #13#10 +
-    '    </Exec>' + #13#10 +
-    '  </Actions>' + #13#10 +
-    '  <Principals>' + #13#10 +
-    '    <Principal>' + #13#10 +
-    '      <RunLevel>HighestAvailable</RunLevel>' + #13#10 +
-    '    </Principal>' + #13#10 +
-    '  </Principals>' + #13#10 +
-    '</Task>';
-
-  if SaveStringToFile(XmlPath, TaskXml, False) then
+  // 用本应用自己的 API（WinExe，无控制台窗口）创建开机自启任务，
+  // 等价于原先 schtasks /XML 的做法，但不再闪控制台窗口
+  HelperPath := ExpandConstant('{app}\{#MyAppApiExeName}');
+  if FileExists(HelperPath) then
   begin
-    if Exec('schtasks', '/Create /TN "DouzhanzheControl" /XML "' + XmlPath + '" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    if Exec(HelperPath, '--autostart', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
       Result := (ResultCode = 0);
-    DeleteFile(XmlPath);
   end;
 end;
 
 // ----------------------------------------------------------
 // 安装后：创建计划任务实现开机自启（与后端 API 使用同一机制）
 // ----------------------------------------------------------
+// ----------------------------------------------------------
+// 判断"已安装版本"是否支持 --maintenance 静默维护（2.0.2-pre.5 起）
+// ----------------------------------------------------------
+// 重要：{app} 里当前装着的 API 可能是老版本，它不认识 --maintenance 参数，
+//       会把它当成普通启动参数直接跑成服务端常驻 → 安装器 ewWaitUntilTerminated
+//       会永远等下去，整个安装卡死。所以必须先判断版本再决定用哪种方式。
+function InstalledVersionSupportsMaintenance(): Boolean;
+var
+  VerFile: String;
+  Lines: TArrayOfString;
+  VerText: String;
+  PrePos: Integer;
+  PreNum: Integer;
+begin
+  Result := False;
+  VerFile := ExpandConstant('{app}\version.txt');
+  if not FileExists(VerFile) then Exit;
+  if not LoadStringsFromFile(VerFile, Lines) then Exit;
+  if Length(Lines) = 0 then Exit;
+  VerText := Trim(Lines[0]);
+  if VerText = '' then Exit;
+  // 主版本必须是 2.0.2
+  if CompareText(Copy(VerText, 1, 5), '2.0.2') <> 0 then Exit;
+  PrePos := Pos('-pre.', VerText);
+  if PrePos = 0 then Exit;                       // 稳定版 2.0.2 不含该能力
+  PreNum := StrToIntDef(Trim(Copy(VerText, PrePos + 5, 10)), 0);
+  Result := (PreNum >= 5);
+end;
+
+// ----------------------------------------------------------
+// 安装前：结束正在运行的旧实例 + 清理旧驱动/旧任务/遗留 WebView2
+// （覆盖安装时防止 exe 文件被锁）
+// ----------------------------------------------------------
+procedure StopOldInstances();
+var
+  ResultCode: Integer;
+  HelperPath: String;
+begin
+  HelperPath := ExpandConstant('{app}\{#MyAppApiExeName}');
+
+  if InstalledVersionSupportsMaintenance() and FileExists(HelperPath) then
+  begin
+    // 新版：交给本应用自己的助手静默清理（它是 WinExe，无控制台窗口，且会自行退出）
+    Exec(HelperPath, '--maintenance', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end
+  else
+  begin
+    // 老版：不认识 --maintenance，必须用 taskkill 结束（老版本本就是控制台程序，会一闪而过）
+    Exec('taskkill', '/f /im {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('taskkill', '/f /im {#MyAppApiExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+  Sleep(1000);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
@@ -320,15 +347,16 @@ var
   StartupLink: String;
   WebView2Dir: String;
 begin
-  // 安装前：先关闭正在运行的程序 + 卸载内核驱动（覆盖安装时防止文件被锁）
+  // 安装前：结束正在运行的旧实例 + 清理旧驱动/旧任务/遗留 WebView2
+  // （覆盖安装时防止 exe 文件被锁）
+  // 新版（已装 >= 2.0.2-pre.5）交给本应用自己的 API 以 --maintenance 模式一次做完：
+  // 它是 WinExe（无控制台窗口），内部用 API 直接结束进程/停服务/删任务，
+  // 不再调 taskkill / sc / schtasks / cmd —— 安装时不会再闪控制台黑框。
+  // 老版本不认识 --maintenance（会当成普通启动跑成服务端常驻，导致安装卡死），
+  // 故由 StopOldInstances() 按已装版本判断并退回 taskkill。
   if CurStep = ssInstall then
   begin
-    Exec('taskkill', '/f /im {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('taskkill', '/f /im {#MyAppApiExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    // WinRing0x64.sys 是内核驱动，进程退出后驱动服务仍在运行，必须停止服务才能释放文件
-    Exec('sc', 'stop WinRing0_1_2_0', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('sc', 'delete WinRing0_1_2_0', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(1000);
+    StopOldInstances();
 
     // 清理旧的前端 JS bundle（覆盖安装时 Vite hash 文件名变化，旧 bundle 不会被删除，
     // 导致后端版本号检测用 FirstOrDefault 取到旧版本，从而误报更新）
@@ -360,13 +388,16 @@ begin
   // 安装后：创建计划任务 + 清理旧版快捷方式
   if CurStep = ssPostInstall then
   begin
+    // 新版 API（WinExe）此时已就位：用它做一次静默清理
+    // —— 清掉历史遗留的本应用 WebView2 渲染进程、旧驱动服务与旧计划任务，全程无窗口闪现。
+    // （安装前的清理受"已装版本是否支持 --maintenance"限制，见 StopOldInstances）
+    Exec(ExpandConstant('{app}\{#MyAppApiExeName}'), '--maintenance', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     // 清理旧版启动文件夹快捷方式（从旧版升级时）
     StartupLink := ExpandConstant('{userstartup}\{#MyAppName}.lnk');
     if FileExists(StartupLink) then
       DeleteFile(StartupLink);
 
-    // 先删除已有计划任务（升级场景）
-    Exec('schtasks', '/Delete /TN "DouzhanzheControl" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    // 先删除已有计划任务（升级场景）—— 由 --maintenance 模式在安装前统一处理，无需再调 schtasks
 
     if WizardIsTaskSelected('autostart') then
     begin
@@ -399,18 +430,17 @@ var
   ResultCode: Integer;
 begin
   Result := True;
-  Exec('taskkill', '/f /im {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('taskkill', '/f /im {#MyAppApiExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // 关闭正在运行的程序 + 停止驱动服务 + 删除计划任务 + 清理遗留 WebView2
+  // 新版用本应用自己的助手静默完成；老版本不认识 --maintenance，必须用 taskkill
+  if InstalledVersionSupportsMaintenance() and
+     FileExists(ExpandConstant('{app}\{#MyAppApiExeName}')) then
+    Exec(ExpandConstant('{app}\{#MyAppApiExeName}'), '--maintenance', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+  else
+  begin
+    Exec('taskkill', '/f /im {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('taskkill', '/f /im {#MyAppApiExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
   Sleep(500);
-
-  // 停止 WinRing0x64 内核驱动服务（否则 .sys 文件被锁定无法删除）
-  Exec('sc', 'stop WinRing0_1_2_0', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('sc', 'delete WinRing0_1_2_0', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-
-  // 删除开机自启计划任务
-  Exec('schtasks', '/Delete /TN "DouzhanzheControl" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-
-  Sleep(300);
 end;
 
 // ----------------------------------------------------------
@@ -462,14 +492,9 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 ; 安装 PawnIO 内核驱动（静默，不重启）
 Filename: "{app}\PawnIO_setup.exe"; Parameters: "-install -silent"; \
   StatusMsg: "正在安装 PawnIO 内核驱动..."; Flags: runascurrentuser; Check: IsAdminLoggedOn
-; 清理旧版驱动（已由 PawnIO 替代）
-Filename: "{sys}\sc.exe"; Parameters: "stop inpoutx64"; Flags: runascurrentuser skipifsilent; Check: IsAdminLoggedOn
-Filename: "{sys}\sc.exe"; Parameters: "delete inpoutx64"; Flags: runascurrentuser skipifsilent; Check: IsAdminLoggedOn
-Filename: "{sys}\sc.exe"; Parameters: "stop WinRing0_1_2_0"; Flags: runascurrentuser skipifsilent; Check: IsAdminLoggedOn
-Filename: "{sys}\sc.exe"; Parameters: "delete WinRing0_1_2_0"; Flags: runascurrentuser skipifsilent; Check: IsAdminLoggedOn
-Filename: "{sys}\cmd.exe"; Parameters: "/c del /q ""{app}\inpoutx64.dll"" 2>nul"; Flags: runascurrentuser skipifsilent; Check: IsAdminLoggedOn
-Filename: "{sys}\cmd.exe"; Parameters: "/c del /q ""{app}\WinRing0x64.*"" 2>nul"; Flags: runascurrentuser skipifsilent; Check: IsAdminLoggedOn
-Filename: "{sys}\cmd.exe"; Parameters: "/c del /q ""{app}\ryzenadj.exe"" 2>nul"; Flags: runascurrentuser skipifsilent; Check: IsAdminLoggedOn
+; 旧版驱动服务/文件、旧开机自启任务、遗留 WebView2 的清理
+; 已在安装前由 {app}\Douzhanzhe.API.exe --maintenance 静默完成（无控制台窗口闪现），
+; 故此处不再调用 sc.exe / cmd.exe。
 ; 安装完成后启动程序（继承安装程序的管理员权限，避免双重 UAC 弹窗）
 Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; \
   Flags: nowait postinstall skipifsilent runascurrentuser

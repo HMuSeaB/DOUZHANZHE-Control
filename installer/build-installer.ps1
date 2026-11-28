@@ -14,7 +14,10 @@ param(
     [string]$ISCC = ""
 )
 
-$ErrorActionPreference = "Stop"
+# 用 Continue 而非 Stop：原生命令（git/npm/dotnet/ISCC）写入 stderr 的
+# 无害警告（如 git 的 CRLF 换行提醒）不应终止构建；真正的失败由各步骤
+# 已有的 $LASTEXITCODE 显式检查捕获。真正的异常（terminating）仍会终止。
+$ErrorActionPreference = "Continue"
 $Root = Split-Path -Parent $PSScriptRoot
 $PSScriptRoot_Fallback = $PSScriptRoot
 
@@ -105,6 +108,14 @@ if (-not (Test-Path "C:\Program Files\dotnet\dotnet.exe")) {
     Write-Host "错误: 未找到 .NET SDK！" -ForegroundColor Red; exit 1
 }
 
+# ── 1.5 备份覆盖审计：新增持久化配置必须入备份分类或审计白名单，否则中断构建 ──
+Write-Host "[1.5/6] 备份覆盖审计..." -ForegroundColor Cyan
+& (Join-Path $Root "tools\audit-backup-coverage.ps1")
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "错误: 备份覆盖审计未通过——请把新增配置加入 Program.cs backupCategories，或在 tools/audit-backup-coverage.ps1 白名单声明不备份理由" -ForegroundColor Red
+    exit 1
+}
+
 # ── 2. 构建前端 ──
 if (-not $SkipFrontend) {
     Write-Host "[2/6] 构建前端..." -ForegroundColor Cyan
@@ -167,13 +178,6 @@ foreach ($f in $ToolFiles) {
     } else {
         Write-Host "  警告: 未找到 $f" -ForegroundColor Yellow
     }
-}
-
-# 复制 sysinfo-ext.ps1（不在 publish 输出中，需手动复制）
-$SysInfoPs1 = Join-Path $Root "server\api\sysinfo-ext.ps1"
-if (Test-Path $SysInfoPs1) {
-    Copy-Item $SysInfoPs1 $ApiDir -Force
-    Write-Host "  已复制: sysinfo-ext.ps1" -ForegroundColor Green
 }
 
 # 复制固定版本文件

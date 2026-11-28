@@ -1,124 +1,117 @@
 # DOUZHANZHE-Control — AGENTS.md
 
-## 已否决 / 已废弃方案（AI 请勿重新引入）
+> **本文件定位**：AI 在本仓库工作的约定与入口，保持精炼；一切**以代码与提交为准**，文档可能滞后。
+> **记忆与内容分工**：Codex 的项目长期约定写本文件；跨项目通用偏好写 `C:\Users\liufe\.codex\AGENTS.md`。进度流水账 → `docs/dev-task-board.md` + `.workbuddy/memory/` 日志；深度细节 → `docs/dev-*.md`；`.workbuddy/memory/MEMORY.md` 仅作项目既有资料，不代表 Codex 记忆。本文件只收"约定"。
 
-### 1. Vite dev server / HMR 热更新
-废弃原因：npm run build 仅 ~200ms，无需 dev server 的额外复杂度。
-- vite.config.js 仅保留 build 配置，无 server.proxy
-- 前端请求直连 C# API（开发 3101 / 安装版 3100）
-- 构建后复制 dist/* → server/api/bin/run/wwwroot/
-- 对应提交: abac20d, 49bbb69
+## 项目简介
 
-### 2. Node.js 后端 (uxtu-backend)
-废弃原因：所有端点已迁移到 C# API (Douzhanzhe.API)。
-- 旧端口 3099 已彻底停用
-- C# API 端口：安装版 3100，开发 3101
-- 对应提交: 61a48a1
+斗战者控制台（Douzhanzhe Console）：联想斗战者系列（战 7000 锐龙版 2025，主板 N176 / OEM 代号 Bellator）的开源硬件控制面板，替代联想电脑管家（Lenovo Vantage）。
+技术栈：.NET 8 Minimal API（`server/api/`）+ React 19 / Vite 前端（`src/`）+ WinForms Shell（WebView2 托盘宿主，`server/shell/`）+ C# HAL（PawnIO 驱动栈，`server/hal/`）。端口：安装版 **3100** / 开发 **3101**（前端由 API 内嵌托管，无 Vite dev server）。
 
-### 3. localStorage 做配置持久化
-否决原因：后端 API 是唯一权威源（single source of truth）。
-- localStorage 仅做页面路由缓存 (dz_page)
-- 主题等持久化配置全部走 POST /api/ui-state
-- 对应决策: 架构讨论 (2026-07-29)
+## 目前架构（细节见文档地图）
 
-### 4. 消息桥 (WebView2 ↔ Shell)
-否决原因：方案太重，用文件 IPC + FileSystemWatcher 替代。
-- Shell 监听 server/config/ui-state.json
-- API 原子写入 (File.WriteAllText → File.Move)
-- 对应决策: 架构讨论 (2026-07-29)
+- **数据流**：React → `/api` HTTP + WebSocket 遥测 → HAL / WMI / PawnIO（EC/SMU/MSR）/ NVAPI；Shell 负责启动/看护 API 并经 WebView2 加载页面，写 `config/permission.json` 上报权限状态。
+- **server/api 服务**：`Program.cs`（~70 端点）、`ProfileService`（性能配置）、`GameProfileService`/`GameScannerService`/`GameCoverService`（游戏规则/扫描/封面）、`ProcessMonitorService`（游戏自动切换）、`FanCurveService`（风扇曲线 EC 直写）、`BackgroundRotationService`（壁纸轮换）、`SystemInfoService`、`OsdService`、`TelemetryBackgroundService`。游戏自动切换必须由后端直接执行；前端 WebSocket 只同步 UI，不能成为切换成功的前提。
+- **server/hal**：`HardwareAbstractionLayer`/`HardwareDetector`/`AmdSmuController`/`IntelPowerController`/`NvapiGpuController`/`GpuController`/`CpuPowerController`/`DriverBridge`(EC IO)/`AppLog`。
+- **前端**：`pages/` 7 页 + `components/panels/` + `components/ui/`；状态用 `hooks/useControlState.js`（模块级单例 + useSyncExternalStore，全 Tab 共享）；API 封装在 `services/uxtuAdapter.js`。
+- **配置目录**：开发共享 `server/config/`，安装版 `<BaseDirectory>\config\`；日志 `%LOCALAPPDATA%\Douzhanzhe Console\logs`。
+- 测试：vitest 仅 2 个文件（`npm test`），后端无测试项目——改动靠 dev 实例实测。
 
-### 5. WinRing0 / inpoutx64 / ryzenadj
-废弃原因：已迁移到 pawnIO 驱动。
-- 全部硬件控制通过 pawnIO.sys
-- 对应分支: feature/pawnio-migration
-- 对应提交: bae2314
+## 开发流程
 
-## 架构要点（AI 请遵守）
+| 命令 | 用途 |
+|------|------|
+| `npm run build` / `lint` / `test` | 前端构建 / 检查 / 单测 |
+| `deploy.ps1` | 构建 + 同步 dist 到 5 个 wwwroot + 写 version.txt |
+| `start-dev.ps1` | 一键开发环境（杀正式版占位、构建、起 3101）|
+| `installer/build-installer.ps1` | 一键打包：[0/6] 版本同步 → [1.5/6] **备份覆盖审计** → 构建 → Inno → [6.5] sync-repos |
 
-- 前端所有 API 请求走相对路径 (/api/...)，由 C# API 处理
-- 配置文件统一存放 server/config/（共享路径）
-- Shell 标题栏主题同步：按钮 → API → 写入 server/config/ui-state.json → FileSystemWatcher → DWM
-- 自动提交: .csproj AfterTargets=Build 执行 sync-repos.ps1
-- 前端部署: deploy.ps1 末尾调用 sync-repos.ps1
-- 私有备份: KanzakiK/DOUZHANZHE-Control-private (docs/，canvas-workspace/ 已移入 docs/v2.0/ 随 docs 同步)
+- **版本号**：`package.json` 直接写预发布号（`2.0.1-pre.N`），每轮 +1；[0/6] 自动同步 CHANGELOG 顶部标题与 `server/api/version.txt`（只改标题不改内容）。
+- **打包前三查**：①CHANGELOG 顶部条目已手写且与版本号一致；②`git log <上版构建点>..HEAD` 审计变更全部入账；③备份覆盖审计 FAIL 先处理。
+- **sync-repos.ps1**：按 frontend/api/chore/docs 分组提交 + push 当前分支；**只在工作树脏时动作**（已 commit 未 push 的它不会推，需手动 push）。构建钩子（.csproj AfterBuild）也会自动 commit+push——手动提交前先 `git log` 查重。
+- **分支策略（2026-10-31 起）**：开发直接在 **main** 上进行（feature/v2.0 已合并进 main 并停用）；本地工作副本也已切到 main。打包与发布均在 main。
 
-## 开发环境限制
+## AI 必须遵守的规则
 
-### apply_patch 工具（2026-07-30 已恢复）
-切换至 CC-Switch 后，apply_patch 工具恢复正常。
-CC-Switch 的协议转换层完整支持 Responses API 工具注册。
-如需调整供应商配置，请通过 CC-Switch 管理工具操作，而非手动编辑 config.toml。
+- **未经用户明确命令，不得创建/推送 GitHub Release**（打 tag、gh release 都算）；"打包" = 本地出 exe。用户明确要发时：`gh release create vX.Y.Z-pre.N --target <当前分支HEAD的SHA> --title ... --notes-file <changelog节> --prerelease <exe>`——**必须带 --target 指向 feature 分支的提交**（默认会打在 main 的 HEAD 上：tag 日期变成 main 的旧提交日期导致 Release 列表排序错乱，且发布页源码指向错误代码——v2.0.2-pre.1 踩过，被迫删除重建）。notes 文件写项目目录内（/tmp 会被沙箱回滚）。
+- **Release 正文不重复标题**：`release-notes-vX.Y.Z.md` 只写 GitHub Release 正文，不得再写与 Release 名称相同的一级标题（H1）；直接从摘要正文开始，标题仅通过 `--title` 提供。
+- **声称完成/发布前必须验证远程可见性**（git fetch + ahead 计数 / gh release view），不凭本地命令成功下结论。
+- **撤版**：`gh release delete <tag> --yes`（附件随删，tag 默认保留）。
+- **新增持久化配置必须过备份覆盖审计**（[1.5/6] FAIL 中断构建）：真用户数据 → 加进 Program.cs `backupCategories`；瞬态/机器相关 → 在 `tools/audit-backup-coverage.ps1` 的 `$allow` 白名单写一行理由。二进制走 `{ "__base64": ... }` 打包机制。
+- 新 UI 严格按产品原型还原，不自行发挥；原型缺内容先问用户。旧页面有意重写，不做增量修补。
+- **禁止手动复制文件**，统一走脚本流程。
+- **开发实例与正式版必须互斥，且由代码自己检测并拒绝启动**（2026-11-02 用户明确要求）：开发实例启动时若检测到正式版在运行（端口 3100 被占用），**必须自行拒绝启动并提示用户退出正式版**；正式版 Shell 若发现 3100 被"非正式安装目录"的 API 占用，同样必须拒绝复用（否则正式版会连到开发后端上）。**不要反复让用户手动关闭服务——关不掉是权限问题，那本来就该由代码检测后拒绝启动，而不是让人去协调。** 判定与实现见 `server/shared/InstanceIdentity.cs`（API 与 Shell 以链接方式共用，不引入新项目依赖）。
+- **诊断环境问题前，先确认"正式版是否在跑"**：开发实例与正式版并存会同时写 EC/SMU（风扇/功耗）、抢 PawnIO 与 WMI 服务，实测会让基频 WMI 查询从 2.1s 退化到 15.8s、遥测出现异常值，容易被误判成产品缺陷。排查前先让正式版退出。
 
-## 开发约定
+## 已否决方案（AI 请勿重新引入）
 
-- 新UI开发阶段严格按产品原型样式还原页面，不自行发挥
-- API对接时发现原型缺内容，先找用户商量，不擅自补充
-- 旧页面有意重写，不做增量修补
-- **禁止手动复制文件**，统一走脚本流程
+1. **Vite dev server / HMR**——构建仅 ~200ms（abac20d, 49bbb69）
+2. **Node.js 后端 uxtu-backend**——已全部迁 C# API（61a48a1）
+3. **localStorage 配置持久化**——后端 API 是唯一权威源（localStorage 仅路由缓存 dz_page）
+4. **WebView2↔Shell 消息桥**——文件 IPC + FileSystemWatcher 替代
+5. **WinRing0 / inpoutx64 / ryzenadj**——已迁 PawnIO（feature/pawnio-migration，bae2314）
+6. **dashboard-default.json 可排序仪表盘**——组件已删，孤儿端点 `/api/default-config` 待清理
 
-### 构建与部署
+## 环境坑（实测）
 
-- 前端构建：`npm run build`（约 200ms）
-- 部署：运行 `deploy.ps1`（自动构建 + 复制 dist/* → 各 wwwroot 目录 + 调用 sync-repos.ps1）
-- 开发启动：运行 `start-dev.ps1`（自动检测端口占用、杀正式版、构建、启动 API）
-- C# API 构建：`server/api/Douzhanzhe.API.csproj` 的 Build 目标也会触发 sync-repos.ps1
-- AI 完成代码/文档任务后，默认运行 `powershell -NoProfile -File sync-repos.ps1` 自动提交并 push；用户明确要求不提交时除外
-- **禁止手动复制文件**，统一走脚本流程
+- **dev 测试实例锁 DLL**：`dotnet bin/build/Douzhanzhe.API.dll` 起的测试实例锁 bin/build，打包必失败——打包前用 CIM 查 `Douzhanzhe.API.dll` 宿主进程清零（正式 API 是独立 exe，勿误杀）。
+- **开发/正式不要写同一个日志文件**：正式版 `app.log`、开发实例 `app-dev.log`（按 `InstanceIdentity.LogSuffix` 隔离，可用环境变量 `DOUZHANZHE_LOG_SUFFIX` 覆盖）。共用一个文件会互相覆盖；且 `File.AppendAllText` 的 `FileShare.Read` 会排斥第二个写入者 → 第二个实例的日志被"文件被占用"静默吞掉并降级到控制台（看不见），排查时表现为"日志凭空消失"。
+- **.ps1 含中文必须带 UTF-8 BOM**：PS 5.1 对无 BOM 按 ANSI 解析，中文必炸（"哈希文本不完整"）。Write 工具默认无 BOM，写完用 `[IO.File]::WriteAllText($p,$c,[Text.UTF8Encoding]::new($true))` 补。
+- **安装目录不能只看 `Environment.SpecialFolder.ProgramFiles`**：Inno 可装到任意盘符（本机正式版为 `D:\Program Files\Douzhanzhe Console`）。正式/开发判定必须读取 Inno 卸载项的 `InstallLocation`；否则正式版会被误判为 dev，日志写进 `app-dev.log`，正式/开发互斥也会失效。
+- **日志轮转必须保留实例后缀**：`app-dev.log` 只能归档为 `app-dev.log.N`，不能落到 `app.log.N`；验证日志系统时必须同时检查文件后缀与归档目标。
+- **Shell 残留清理不能只按启动先后判断**：正常重复启动也会“更早”，必须同时确认同目录、路径可读，且进程启动时间早于当前 exe 的 `LastWriteTime`。
+- **构建钩子自动提交**：`dotnet build` 触发 sync-repos 自动 commit+push（"api: 更新 API"）——大改动先手动 commit 拿清晰提交信息。
+- **docs/ 整体被主仓库 .gitignore**（有意设计），随私有 docs 子仓库（main 分支）同步。
 
-### 同步脚本（sync-repos.ps1）
+## 文档地图与同步约定
 
 - 主仓库自动按 4 类分组提交：`frontend:`、`api:`、`chore:`、`docs:`
   - `frontend:` — src/*、index.html、vite.config.js
   - `api:` — server/*
   - `chore:` — *.ps1、*.bat、*.csproj、package.json、package-lock.json 等
   - `docs:` — AGENTS.md、docs/*、README*
-- 主仓库提交后自动 push 到当前分支的 origin
+- 本地 Fork 分支为 `fix/memory-v2-integration`（远端 `origin-fork`），`main` 保持与上游 `origin/main` 对齐
+- 可随时运行 `powershell -NoProfile -File tools\upstream-digest.ps1` 查看上游真实更新摘要与潜在冲突，或通过 `.github/workflows/upstream-watch.yml` 自动开同步 PR
 - docs/ 作为私有子仓库同步到 main 分支；canvas-workspace/ 已移入 docs/v2.0/，随 docs 子仓库一起同步
-- 手动运行：`powershell -NoProfile -File sync-repos.ps1`
 
 ### 工具脚本索引（tools/）
 
-**写任何新脚本前先读 `tools/README.md`** —— 里面登记了所有现成工具、适用场景与已知坑，
-避免重复造轮子。
+**写任何新脚本前先读 `tools/README.md`** —— 里面登记了所有现成工具、适用场景与已知坑，避免重复造轮子。
 
 验证修复是否真机生效的标准流程（前两步零风险）：
 
 ```powershell
-.\tools\watch-applog.ps1 -Summary -Since "<新版本启动时刻>"   # 日志判定（-Since 必需）
-node tools\verify-build-strings.js                            # 确认改动编进了二进制
-node tools\regression-api.js --port 3100 --mode cfg-office    # API 回归（自带备份/恢复）
-node tools\probe-fan.js --readonly                            # 探查当前设定
+.\tools\watch-applog.ps1 -Summary -Since "<新版本启动时刻>"
+node tools\verify-build-strings.js
+node tools\regression-api.js --port 3100 --mode cfg-office
+node tools\probe-fan.js --readonly
+powershell -NoProfile -File tools\audit-backup-coverage.ps1
+powershell -NoProfile -File tools\upstream-digest.ps1
 ```
 
 | 脚本 | 作用 |
 |---|---|
 | `tools/watch-applog.ps1` | 日志观察台。实时 tail `app.log` 并高亮关键事件；`-Summary` 出统计与判定 |
 | `tools/verify-build-strings.js` | 检索构建产物里的方法名(UTF-8)/字面量(UTF-16LE)，确认改动真编进去了 |
-| `tools/regression-api.js` | 9 组断言式回归测试（`[1]`–`[8]`，含 `[3b]` 被拒请求不写硬件、`[8]` 11 端点前置守卫），退出码非 0 即失败 |
+| `tools/regression-api.js` | 9 组断言式回归测试，退出码非 0 即失败 |
 | `tools/probe-fan.js` | 调速设定探查/写入，验证落盘、模式钳位、切换后不丢失 |
+| `tools/audit-backup-coverage.ps1` | 备份覆盖审计门禁，核对配置引用、备份分类与白名单 |
+| `tools/upstream-digest.ps1` | 上游雷达：过滤自动同步噪音并列出上游真实变更与冲突预警 |
 | `tools/check-dll-versions.ps1` | 列出/对比目录里程序集的 `AssemblyVersion`，抓合并发布时的版本漂移 |
 | `tools/soak-monitor.ps1` | 长时采样进程内存/句柄 |
 | `tools/gen-build-info.ps1` | 生成 `build-info.json` |
 | `tools/crash/` | 本机蓝屏病历与急救脚本（转储配置 / 验证器开关 / dmp 分析），入口 `tools/crash/README.md` |
 
-配套技能 `douzhanzhe-fix-verify`（用户级）含完整 API 契约与日志判定指标。
-
-**三条最容易踩的**：
-- `app.log` **不随升级清空** → 判定修复必须用 `-Since` 过滤，否则会把旧版本的病态数据算进去
-- 打 API **必须带 `Origin: http://127.0.0.1:<port>`**，除 `/api/health` 外不带一律 403
-- 会改用户配置的脚本**必须自带备份/恢复**，跑完要向用户报告已恢复
-
-### UI 迁移进度（2026-08-01 更新）
-
-#### 已完成
-- 仪表盘（Dashboard）— 原型样式重写
-- 控制面板（ControlPanel）— Intel CPU/Power/Performance + AMD CPU/Power
-- 风扇控制（FanControl / FanCurvePanel）— RPM 曲线、双风扇可视化、手动调速
-- 平台控制（PlatformControl）— 键盘灯/GPU 模式/键盘锁/EC 信息
-- 切换至 CC-Switch，apply_patch 工具恢复
- - 游戏（Games / GameProfilesPanel）— 海报卡片墙、自动切换、扫描/添加/编辑规则
- - 系统信息（SysInfo / SystemInfoPanel）— 硬件配置卡片网格、刷新
- - 设置（Settings / SettingsPanel）— 主题/配色、自启、背景、快捷键、备份、关于
-
-#### 待完成
-- 全部页面已完成；剩余 v2.0 缺口与实施清单见 docs/v2.0/gap-audit.md
+| 文档 | 主题 |
+|------|------|
+| `docs/dev-index.md` | 文档索引 / 技术栈 / 快速启动 |
+| `docs/dev-architecture.md` | 整体架构分层与数据流 |
+| `docs/dev-backend.md` | 后端服务 / 驱动依赖链 / **备份导出导入与覆盖审计** |
+| `docs/dev-frontend.md` | 前端组件树与依赖 |
+| `docs/dev-api.md` | API 端点定义 |
+| `docs/dev-ec-map.md` | EC 寄存器映射（DSDT 反编译佐证）|
+| `docs/dev-task-board.md` | 任务看板（进度记录在此）|
+| `docs/v2.0/gap-audit.md` | v2.0 文档 vs 代码差距审计 |
+| `docs/v2.0/product-design-guide.md` / `tab-switch-shared-state.md` | 产品设计 / 共享状态设计 |
+| `docs/plans/` | 功能设计文档（如 game-cover-steamgriddb.md）|
+| `.workbuddy/memory/MEMORY.md` | 项目笔记与实机记录 |

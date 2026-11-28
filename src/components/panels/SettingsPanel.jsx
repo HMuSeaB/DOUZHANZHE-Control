@@ -22,6 +22,8 @@ const BG_INTERVALS = [
   { id: "30m", label: "每 30 分钟" },
   { id: "1h", label: "每 1 小时" },
   { id: "3h", label: "每 3 小时" },
+  { id: "6h", label: "每 6 小时" },
+  { id: "12h", label: "每 12 小时" },
   { id: "1d", label: "每天" },
 ];
 
@@ -50,7 +52,7 @@ export default function SettingsPanel({ theme, setTheme }) {
   const [bg, setBg] = useState({ enabled: false, opacity: 60, blur: 45, maskColor: "black", hasImage: false, url: null });
 
   const [selectedCats, setSelectedCats] = useState(() =>
-    Object.fromEntries(["config", "games", "hotkeys", "appearance", "autostart", "background"].map(c => [c, c !== "autostart" && c !== "background"]))
+    Object.fromEntries(["config", "games", "hotkeys", "appearance", "covers", "autostart", "background", "sgdbkey"].map(c => [c, !["autostart", "background", "sgdbkey"].includes(c)]))
   );
   const importInputRef = useRef(null);
 
@@ -62,6 +64,7 @@ export default function SettingsPanel({ theme, setTheme }) {
   const [bgSource, setBgSource] = useState("local");
   const [bgInterval, setBgInterval] = useState("1h");
   const [bgApiUrl, setBgApiUrl] = useState("");
+  const [bgRotating, setBgRotating] = useState(false);
 
   const fileInputRef = useRef(null);
   const colorInputRef = useRef(null);
@@ -170,6 +173,8 @@ export default function SettingsPanel({ theme, setTheme }) {
       const d = await res.json();
       if (d.ok) {
         toast?.(`已恢复 ${d.restored} 项配置，刷新后生效`, "success");
+        // 导入可能改变主题/配置/缓存，直接刷新页面最稳妥
+        setTimeout(() => { window.location.reload(); }, 600);
       } else {
         toast?.(d.error || "导入失败", "error");
       }
@@ -267,6 +272,35 @@ export default function SettingsPanel({ theme, setTheme }) {
 
   const handleBgApiUrlCommit = async () => {
     await saveBgOpts({ apiUrl: bgApiUrl.trim() });
+  };
+
+  const handleBgRotateNow = async () => {
+    const url = bgApiUrl.trim();
+    if (!url) { toast?.("请先填写 API 地址", "error"); return; }
+    setBgRotating(true);
+    try {
+      // 先提交当前输入地址，确保后端使用的是最新值
+      await saveBgOpts({ apiUrl: url });
+      const res = await fetch("/api/background-rotate-now", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+      });
+      const d = await res.json();
+      if (d.ok) {
+        const nextUrl = "/api/background?t=" + Date.now();
+        updateBg(prev => ({ ...prev, enabled: true, hasImage: true, url: nextUrl }));
+        syncWallpaperCss({ ...bg, enabled: true, hasImage: true, url: nextUrl });
+        saveBgOpts({ enabled: true, hasImage: true });
+        toast?.("已切换壁纸", "success");
+      } else {
+        toast?.(d.error || "切换失败", "error");
+      }
+    } catch (e) {
+      toast?.("请求失败: " + e.message, "error");
+    } finally {
+      setBgRotating(false);
+    }
   };
 
   const handleBgOpacity = async (v) => {
@@ -432,7 +466,7 @@ export default function SettingsPanel({ theme, setTheme }) {
             </span>
           </div>
           <div className="set-row">
-            <span className="rk"><b>最小化启动</b><small>启动时收起主窗口至托盘，仅在后台守护硬件</small></span>
+            <span className="rk"><b>最小化启动</b><small>每次启动（含开机自启）都收起主窗口至托盘，仅在后台守护硬件</small></span>
             <span className="rctrl">
               <label className="switch">
                 <input type="checkbox" checked={autoStartMin} onChange={(e) => toggleAutoStartMin(e.target.checked)} aria-label="最小化启动" />
@@ -471,11 +505,17 @@ export default function SettingsPanel({ theme, setTheme }) {
           {bgSource === "network" && (
             <>
               <div className={`set-row bg-dep ${bgEnabled ? "" : "disabled"}`}>
-                <span className="rk"><b>API 地址</b><small>返回 {`{ urls: [...] }`} 或顶层数组的 JSON 接口</small></span>
+                <span className="rk"><b>API 地址</b><small>支持 JSON 列表/对象，或接口直接返回 / 302 跳转到图片</small></span>
                 <span className="rctrl">
-                  <input type="text" className="api-input" value={bgApiUrl} placeholder="https://example.com/wallpapers.json"
-                    onChange={(e) => handleBgApiUrlChange(e.target.value)}
-                    onBlur={() => handleBgApiUrlCommit()} />
+                  <span className="api-row">
+                    <input type="text" className="api-input" value={bgApiUrl} placeholder="https://example.com/wallpapers.json"
+                      onChange={(e) => handleBgApiUrlChange(e.target.value)}
+                      onBlur={() => handleBgApiUrlCommit()} />
+                    <button className="btn primary rotate-now-btn" onClick={handleBgRotateNow} disabled={bgRotating}
+                      title="从接口地址立即获取一张壁纸并生效">
+                      {ICONS.update}{bgRotating ? "切换中…" : "立刻切换"}
+                    </button>
+                  </span>
                 </span>
               </div>
               <div className={`set-row bg-dep ${bgEnabled ? "" : "disabled"}`}>
@@ -489,11 +529,11 @@ export default function SettingsPanel({ theme, setTheme }) {
             </>
           )}
           <div className={`set-row bg-dep ${bgEnabled ? "" : "disabled"}`}>
-            <span className="rk"><b>透明度</b><small>壁纸层叠加在控件之下的显现程度</small></span>
+            <span className="rk"><b>透明度</b><small>单一滑块：同时控制壁纸显现与卡片通透度（越大越透）</small></span>
             <span className="rctrl"><input type="range" className="slider" min="0" max="100" value={bgOpacity} onChange={(e) => handleBgOpacity(Number(e.target.value))} /><span className="pv">{bgOpacity}%</span></span>
           </div>
           <div className={`set-row bg-dep ${bgEnabled ? "" : "disabled"}`}>
-            <span className="rk"><b>模糊度</b><small>0 时退化为普通壁纸模式，调高则强化 Mica 质感</small></span>
+            <span className="rk"><b>模糊度</b><small>非线性校准：低值平缓、高值明显，强化 Mica 质感</small></span>
             <span className="rctrl"><input type="range" className="slider" min="0" max="100" value={bgBlur} onChange={(e) => handleBgBlur(Number(e.target.value))} /><span className="pv">{bgBlur}%</span></span>
           </div>
           <div className={`set-row bg-dep ${bgEnabled ? "" : "disabled"}`}>
@@ -539,11 +579,13 @@ export default function SettingsPanel({ theme, setTheme }) {
           <div className="bak-grid">
            {[
               { id: "config", label: "配置参数", desc: "各预设的性能 / 功耗曲线" },
-              { id: "games", label: "游戏规则", desc: "游戏绑定与自动切换规则" },
+              { id: "games", label: "游戏规则", desc: "游戏绑定、自动切换规则与商店 ID" },
               { id: "hotkeys", label: "快捷键", desc: "全局热键绑定" },
               { id: "appearance", label: "外观与配色", desc: "主题模式与强调色" },
+              { id: "covers", label: "游戏封面图", desc: "SGDB 下载 / 本地上传的封面" },
               { id: "autostart", label: "开机自启", desc: "自启与最小化启动" },
-              { id: "background", label: "自定义背景", desc: "壁纸来源与模糊参数" },
+              { id: "background", label: "壁纸设置与图片", desc: "轮换接口地址、参数与壁纸本体" },
+              { id: "sgdbkey", label: "SGDB Key", desc: "SteamGridDB API Key（凭据，仅自用备份时勾选）" },
             ].map(item => (
               <label key={item.id} className="bak-item">
                 <input

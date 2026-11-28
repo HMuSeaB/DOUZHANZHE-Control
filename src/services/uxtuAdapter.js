@@ -61,10 +61,6 @@ const _halToPowerPlanId = Object.entries(powerPlanHALMap).reduce((acc, [id, hal]
 export const BUILTIN_MODE_ORDER = ['cfg-silent', 'cfg-office', 'cfg-beast', 'cfg-gaming'];
 
 // 配置 id → 性能模式裸名（唯一解包点，供 MODE_FAN_DEFAULTS/FAN_RANGES 等按性能模式取值）
-export function perfModeOf(profile) {
-  return profile?.thermalMode || 'office';
-}
-
 // 由「配置 id（或裸性能模式名，兼容旧值）」解析出性能模式裸名。
 // profileList 用于把 cfg- 配置 id 查成其 thermalMode；裸名则原样返回。
 export function resolvePerfMode(mode, profiles) {
@@ -95,6 +91,15 @@ export async function applyHardwareControl(target, value, mode) {
   });
   if (!res.ok) throw new Error(`HAL 返回 ${res.status}`);
   return res.json();
+}
+
+export async function requestSystemRestart() {
+  const res = await fetch("/api/system/restart", { method: "POST" });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || `重启请求返回 ${res.status}`);
+  }
+  return data;
 }
 
 
@@ -136,12 +141,6 @@ export async function applyGpuControl(action, value, min, max, mode) {
 }
 
 // NVAPI 状态 (超频偏移/功率/温度限制)
-export async function fetchNvapiStatus() {
-  const res = await fetch(`/api/nvapi/status`);
-  if (!res.ok) throw new Error(`NVAPI 状态返回 ${res.status}`);
-  return res.json();
-}
-
 // NVAPI 超频: coreOffsetMhz / memOffsetMhz 偏移值
 export async function applyNvapiOverclock(coreOffsetMhz, memOffsetMhz, mode) {
   const url = mode ? `/api/nvapi/overclock?mode=${mode}` : `/api/nvapi/overclock`;
@@ -182,12 +181,13 @@ export const FULL_FAN_RANGE = {
   smallMin: 1700, smallMax: 8200,
 };
 
-// 全量参数默认值 (兆底，用于 UI 层显示)
+// 全量参数默认值 (兜底，用于 UI 层显示)
 // 注意：风扇转速随模式变化，这里只是占位符，实际使用时会被各模式默认值覆盖
 export const FULL_PARAMS = {
   cpuFreqLimitEnabled: false, cpuFreqLimitMhz: 4500, cpuTurboDisabled: false,
   cpuTempLimitC: 80, cpuCoreLimit: 0, cpuPowerPlan: "balance", cpuVoltageOffset: 0,
   cpuLongPptW: 55, cpuShortPptW: 70,
+  perCoreCo: [],  // 逐核 CO：后端 smu.perCoreCo 的扁平化结果（数组，空=未启用）
   gpuFreqLimitEnabled: false, gpuFreqLimitMhz: 2600, gpuCoreFreqMhz: 2750,
   gpuMemFreqMhz: 0, gpuPptLimitW: 75, gpuTempLimitC: 87,
   ocCoreOffsetMhz: 0, ocMemOffsetMhz: 0,
@@ -292,13 +292,44 @@ export async function applySmuSet(parameter, valueM, mode) {
   return res.json();
 }
 
-// ── CPU 性能控制 (powercfg 电源计划 API) ──
-
-export async function fetchCpuPowerStatus() {
-  const res = await fetch("/api/cpu/status");
-  if (!res.ok) throw new Error("CPU status returned " + res.status);
+// ── AMD 逐核 Curve Optimizer ──
+// 端点始终返回 200 + { ok, results }，业务失败体现在 ok=false，不要只看 HTTP 状态。
+export async function fetchPerCoreCo() {
+  const res = await fetch("/api/smu/co-per-core");
+  if (!res.ok) throw new Error("co-per-core fetch returned " + res.status);
   return res.json();
 }
+
+export async function applyPerCoreCo(offsets, mode) {
+  const url = mode ? `/api/smu/co-per-core?mode=${encodeURIComponent(mode)}` : "/api/smu/co-per-core";
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ offsets }),
+  });
+  if (!res.ok) throw new Error("co-per-core apply returned " + res.status);
+  return res.json();
+}
+
+export async function clearPerCoreCo(mode) {
+  const url = mode ? `/api/smu/co-per-core/clear?mode=${encodeURIComponent(mode)}` : "/api/smu/co-per-core/clear";
+  const res = await fetch(url, { method: "POST" });
+  if (!res.ok) throw new Error("co-per-core clear returned " + res.status);
+  const data = await res.json();
+  if (data?.ok === false) {
+    throw new Error(data.error || data.warning || "逐核写 0 未全部成功，配置保持不变");
+  }
+  return data;
+}
+
+// 只读探针：只发 get-coper-options，不写任何电压曲线
+export async function probePerCoreCo() {
+  const res = await fetch("/api/smu/co-per-core/probe", { method: "POST" });
+  if (!res.ok) throw new Error("co-per-core probe returned " + res.status);
+  return res.json();
+}
+
+// ── CPU 性能控制 (powercfg 电源计划 API) ──
 
 export async function setCpuFreqLimit(mhz, mode) {
   const url = mode ? `/api/cpu/freq-limit?mode=${mode}` : `/api/cpu/freq-limit`;
@@ -362,11 +393,15 @@ export async function switchMode(mode) {
 }
 
 export async function syncOverrides(mode, overrides) {
-  await fetch("/api/overrides/sync", {
+  const res = await fetch("/api/overrides/sync", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ mode, overrides }),
-  }).catch(e => console.warn("[syncOverrides]", e));
+  });
+  if (!res.ok) throw new Error("sync overrides returned " + res.status);
+  const data = await res.json().catch(() => ({}));
+  if (data?.ok === false) throw new Error(data.error || "恢复默认失败");
+  return data;
 }
 
 export async function clearOverrides(mode, fields) {
@@ -376,7 +411,11 @@ export async function clearOverrides(mode, fields) {
     body: JSON.stringify({ mode, fields }),
   });
   if (!res.ok) throw new Error("clear overrides failed");
-  return res.json();
+  const data = await res.json();
+  if (data?.ok === false) {
+    throw new Error(data.error || data.warning || "恢复默认失败");
+  }
+  return data;
 }
 
 // ── 后端嵌套格式 → 前端扁平格式 ──
@@ -429,6 +468,7 @@ export function flattenBackendOverrides(nested, maxCores = 16) {
     if (nested.smu.shortPowerLimitW != null) flat.cpuShortPptW = nested.smu.shortPowerLimitW;
     if (nested.smu.tempLimitC != null) flat.cpuTempLimitC = nested.smu.tempLimitC;
     if (nested.smu.coAll != null) flat.cpuVoltageOffset = nested.smu.coAll;
+    if (nested.smu.perCoreCo != null) flat.perCoreCo = nested.smu.perCoreCo;
   }
 
   // Fan
@@ -596,7 +636,9 @@ export async function reapplyOverrides(mode, overrides) {
 
   // ② SMU 逐项写入（绕过 uxtu/apply，避免反序列化失败触发 fallback 链）
   const smuFields = ["cpuLongPptW", "cpuShortPptW", "cpuTempLimitC", "cpuVoltageOffset"];
-  const hasSmu = smuFields.some(f => f in overrides);
+  const hasPerCore = Array.isArray(overrides.perCoreCo) && overrides.perCoreCo.length > 0;
+  // 逐核 CO 也算「SMU 有设置」：这样只有逐核配置时，⑦ 的两次延迟重发同样会触发。
+  const hasSmu = smuFields.some(f => f in overrides) || hasPerCore;
   if (hasSmu) {
     const smuPromises = [];
     if ("cpuLongPptW" in overrides) smuPromises.push(applySmuSet("stapm_limit", overrides.cpuLongPptW, mode));
@@ -604,6 +646,13 @@ export async function reapplyOverrides(mode, overrides) {
     if ("cpuTempLimitC" in overrides) smuPromises.push(applySmuSet("tctl_temp", overrides.cpuTempLimitC, mode));
     if ("cpuVoltageOffset" in overrides) smuPromises.push(applySmuSet("co_all", overrides.cpuVoltageOffset, mode));
     await Promise.all(smuPromises.map(p => p.catch(e => console.warn("[SMU] set:", e))));
+  }
+
+  // ②b 逐核 CO：一次批量端点下发 16 条（实测约 15ms），随 SMU 一起参与 ⑦ 的延迟重发。
+  // 模式切换 / EC 预设会覆盖 SMU 值，逐核和其他 SMU 参数一样需要幂等重发，
+  // 不能为了省 3×16=48 条命令而牺牲恢复能力。
+  if (hasPerCore) {
+    await applyPerCoreCo(overrides.perCoreCo, mode).catch(e => console.warn("[SMU] per-core CO:", e));
   }
 
   // ③ GPU 核心频率
@@ -701,6 +750,7 @@ export async function reapplyOverrides(mode, overrides) {
       if ("cpuShortPptW" in overrides) ps.push(applySmuSet("short_power_limit", overrides.cpuShortPptW, mode));
       if ("cpuTempLimitC" in overrides) ps.push(applySmuSet("tctl_temp", overrides.cpuTempLimitC, mode));
       if ("cpuVoltageOffset" in overrides) ps.push(applySmuSet("co_all", overrides.cpuVoltageOffset, mode));
+      if (hasPerCore) ps.push(applyPerCoreCo(overrides.perCoreCo, mode));
       return Promise.all(ps.map(p => p.catch(() => {})));
     };
     const t1 = setTimeout(() => {
@@ -779,15 +829,42 @@ export async function launchGameProfile(id) {
 export function applyWallpaperCss(opts) {
   const root = document.documentElement;
   const show = !!opts.enabled && !!opts.hasImage && !!opts.url;
-  root.style.setProperty("--wallpaper-opacity", show ? String((opts.opacity ?? 60) / 100) : "0");
-  root.style.setProperty("--wallpaper-blur", String(Math.round((opts.blur ?? 45) / 100 * 60)) + "px");
+  const opacity = (opts.opacity ?? 60) / 100; // 0~1，单一滑块同时驱动壁纸与卡片
+  root.style.setProperty("--wallpaper-opacity", show ? String(opacity) : "0");
+  // 卡片通透度：与壁纸滑块联动（越大越透）。
+  // 范围约 88%(接近不透明) → 58%(很透)；默认值 60 时约 70%，正好对标「添加规则」卡片观感。
+  const cardMixPct = Math.max(50, 88 - opacity * 30);
+  root.style.setProperty("--card-mix", cardMixPct.toFixed(1) + "%");
+  // 模糊度：非线性（感知均匀）。0~100 → 0~60px，采用平方曲线。
+  // 低值变化平缓、高值变化明显，修正「20 以下变化大、20 以上变化小」的线性错觉。
+  const blurPx = Math.round(60 * Math.pow((opts.blur ?? 45) / 100, 2));
+  root.style.setProperty("--wallpaper-blur", blurPx + "px");
   root.style.setProperty("--wallpaper-image", show ? `url("${opts.url}")` : "none");
+}
+
+// 壁纸自动轮换：后端把 bgLastRotated（Unix 秒）塞进遥测 WS 帧，前端检测到变化后调用本函数。
+// 重新读取背景配置，并以缓存戳 (?t=) 套用 /api/background，保证拿到轮换后的新图
+// （接口本身 Cache-Control: no-store，配合 URL 变化必然重新拉取）。
+export async function refreshWallpaperOnRotate(rotatedStamp) {
+  try {
+    const res = await fetch("/api/background-opts");
+    const d = await res.json();
+    const url = d.hasImage ? `/api/background?t=${rotatedStamp}` : null;
+    applyWallpaperCss({ ...d, enabled: !!d.enabled, hasImage: !!d.hasImage, url });
+  } catch { /* 后端离线时忽略 */ }
 }
 
 export async function fetchProfiles() {
   const res = await fetch("/api/profiles");
   if (!res.ok) throw new Error("profiles fetch failed");
-  return res.json();
+  const data = await res.json();
+  const list = Array.isArray(data?.profiles) ? data.profiles : [];
+  // 旧版索引可能同时保留裸名和 cfg- 两组内置配置；只让规范 cfg-* 配置进入 UI，
+  // 避免首页/下拉框重复显示。对应的旧文件仍保留，不做破坏性删除。
+  return {
+    ...data,
+    profiles: list.filter(p => !p.builtIn || BUILTIN_MODE_ORDER.includes(p.id)),
+  };
 }
 
 export async function fetchProfile(id) {

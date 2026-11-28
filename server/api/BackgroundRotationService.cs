@@ -19,6 +19,11 @@ public class BackgroundRotationService : BackgroundService
     private DateTime _lastRotation = DateTime.MinValue;
     private string _configSignature = "";
     private int _urlIndex;
+    private readonly SemaphoreSlim _busy = new(1, 1);
+    private readonly Random _rng = new();
+
+    /// <summary>最近一次成功轮换的 UTC 时间戳；供遥测 WS 帧携带，前端据此刷新背景图。</summary>
+    public static DateTime? LastRotatedUtc { get; private set; } = null;
 
     public BackgroundRotationService(string configDir)
     {
@@ -26,6 +31,7 @@ public class BackgroundRotationService : BackgroundService
         _optsPath = Path.Combine(configDir, "background-opts.json");
         _http.Timeout = TimeSpan.FromSeconds(12);
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("DouzhanzheConsole-BackgroundRotation/1.0");
+        _urlIndex = _rng.Next(1, 100000); // 随机起始，避免每次服务启动都从列表第 0 张图开始
     }
 
     protected override async Task ExecuteAsync(CancellationToken ct)
@@ -47,8 +53,9 @@ public class BackgroundRotationService : BackgroundService
                     var due = now - _lastRotation >= TimeSpan.FromSeconds(intervalSeconds);
                     if (signature != _configSignature || due)
                     {
-                        await RotateOnceAsync(opts.ApiUrl, ct);
-                        _lastRotation = DateTime.UtcNow;
+                        await _busy.WaitAsync(ct);
+                        try { await RotateOnceAsync(opts.ApiUrl, ct); }
+                        finally { _busy.Release(); }
                     }
                 }
 
@@ -105,72 +112,169 @@ public class BackgroundRotationService : BackgroundService
         };
     }
 
-    private async Task RotateOnceAsync(string apiUrl, CancellationToken ct)
+    private async Task<string> RotateOnceAsync(string apiUrl, CancellationToken ct)
     {
+        if (string.IsNullOrWhiteSpace(apiUrl))
+            return "error:未配置 API 地址";
+
         try
         {
-            var urls = await FetchImageUrlsAsync(apiUrl, ct);
-            if (urls.Count == 0)
+            using var resp = await _http.GetAsync(apiUrl, HttpCompletionOption.ResponseHeadersRead, ct);
+            var media = resp.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() ?? "";
+
+            string? imageUrl = null;
+            byte[]? bytes = null;
+
+            if (media.StartsWith("image/"))
             {
-                AppLog.Write("Background", "网络轮换: API 返回空列表，保留当前图");
-                return;
+                // 接口直接返回图片（可能经过 302 跳转到图片地址），响应体即是图片
+                imageUrl = resp.RequestMessage?.RequestUri?.ToString() ?? apiUrl;
+                bytes = await resp.Content.ReadAsByteArrayAsync(ct);
+            }
+            else
+            {
+                // 非图片响应：按 JSON / 纯文本收集候选图片地址，再逐个校验 Content-Type
+                var body = await resp.Content.ReadAsStringAsync(ct);
+                var candidates = CollectImageCandidates(body);
+                if (candidates.Count == 0)
+                {
+                    var trimmed = body.Trim();
+                    if (IsHttpUrl(trimmed)) candidates.Add(trimmed);
+                }
+                if (candidates.Count == 0)
+                    return "error:接口未返回可识别的图片地址（支持 JSON / 图片直链 / 文本 URL）";
+
+                int n = candidates.Count;
+                int start = _urlIndex % n;
+                bool ok = false;
+                for (int k = 0; k < n && !ok; k++)
+                {
+                    var cand = candidates[(start + k) % n];
+                    if (cand.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var comma = cand.IndexOf(',');
+                        if (comma <= 0) continue;
+                        try
+                        {
+                            var meta = cand.Substring(0, comma).ToLowerInvariant();
+                            bytes = Convert.FromBase64String(cand.Substring(comma + 1));
+                            media = meta.Contains("png") ? "image/png" : meta.Contains("webp") ? "image/webp" : "image/jpeg";
+                            imageUrl = cand;
+                            ok = true;
+                        }
+                        catch { /* 跳过损坏的 data URL，尝试下一个候选 */ }
+                        continue;
+                    }
+                    try
+                    {
+                        using var imgResp = await _http.GetAsync(cand, HttpCompletionOption.ResponseHeadersRead, ct);
+                        var cMedia = imgResp.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() ?? "";
+                        if (!cMedia.StartsWith("image/")) continue; // 非图片，尝试下一个候选
+                        imageUrl = imgResp.RequestMessage?.RequestUri?.ToString() ?? cand;
+                        media = cMedia;
+                        bytes = await imgResp.Content.ReadAsByteArrayAsync(ct);
+                        ok = true;
+                    }
+                    catch { /* 候选不可达，尝试下一个 */ }
+                }
+                if (!ok) return "error:候选地址均不是有效图片";
+                _urlIndex++;
             }
 
-            var pick = urls[_urlIndex % urls.Count];
-            _urlIndex++;
-            AppLog.Write("Background", $"网络轮换: 下载 {pick}");
+            if (bytes == null || bytes.Length == 0)
+                return "error:图片内容为空";
+            if (bytes.Length > 20 * 1024 * 1024)
+                return "error:图片超过 20MB 限制";
 
-            using var resp = await _http.GetAsync(pick, HttpCompletionOption.ResponseHeadersRead, ct);
-            resp.EnsureSuccessStatusCode();
-            var bytes = await resp.Content.ReadAsByteArrayAsync(ct);
-            if (bytes.Length == 0 || bytes.Length > 20 * 1024 * 1024)
-            {
-                AppLog.Write("Background", $"网络轮换: 图片大小非法 ({bytes.Length} bytes)，保留当前图");
-                return;
-            }
-
-            var ext = DetectExt(resp, pick);
-            await ReplaceImageAsync(bytes, ext, pick, ct);
+            var ext = DetectExt(media, imageUrl ?? apiUrl);
+            await ReplaceImageAsync(bytes, ext, imageUrl ?? apiUrl, ct);
+            _lastRotation = DateTime.UtcNow;
+            LastRotatedUtc = DateTime.UtcNow;
+            AppLog.Write("Background", $"网络轮换: ✓ {ext} ← {imageUrl}");
+            return "ok:" + imageUrl;
         }
         catch (Exception ex)
         {
-            AppLog.Write("Background", $"网络轮换失败: {ex.Message}，保留当前图");
+            AppLog.Write("Background", $"网络轮换失败: {ex.Message}");
+            return "error:" + ex.Message;
         }
     }
 
-    private async Task<List<string>> FetchImageUrlsAsync(string apiUrl, CancellationToken ct)
+    /// <summary>
+    /// 手动立即轮换一次：前端「立刻切换」按钮调用。可传入临时 URL 覆盖已保存配置。
+    /// 返回 "ok:<图片地址>" 或 "error:<原因>"。
+    /// </summary>
+    public async Task<string> RotateNowAsync(string? requestedUrl, CancellationToken ct)
     {
-        var json = await _http.GetStringAsync(apiUrl, ct);
-        using var doc = JsonDocument.Parse(json);
-        var root = doc.RootElement;
-        var urls = new List<string>();
-
-        void Collect(JsonElement el)
+        var opts = ReadOpts();
+        var url = string.IsNullOrWhiteSpace(requestedUrl) ? opts.ApiUrl : requestedUrl!;
+        await _busy.WaitAsync(ct);
+        try
         {
-            if (el.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var item in el.EnumerateArray()) Collect(item);
-            }
-            else if (el.ValueKind == JsonValueKind.String)
-            {
-                var s = el.GetString();
-                if (!string.IsNullOrWhiteSpace(s) && IsHttpUrl(s)) urls.Add(s);
-            }
-            else if (el.ValueKind == JsonValueKind.Object
-                     && el.TryGetProperty("url", out var u)
-                     && u.ValueKind == JsonValueKind.String)
-            {
-                var s = u.GetString();
-                if (!string.IsNullOrWhiteSpace(s) && IsHttpUrl(s)) urls.Add(s);
-            }
+            return await RotateOnceAsync(url, ct);
         }
+        finally
+        {
+            _busy.Release();
+        }
+    }
 
-        if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("urls", out var arr))
-            Collect(arr);
-        else
-            Collect(root);
+    // 更可能是图片地址的字段名（优先尝试）
+    private static readonly HashSet<string> ImageUrlKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "url", "src", "image", "img", "pic", "picture", "link",
+        "image_url", "img_url", "cover", "thumbnail", "origin", "original"
+    };
 
-        return urls;
+    // 从 JSON / 纯文本响应中收集所有候选图片地址，按优先级排序：
+    // 命名字段(url/src/...) > data:image 内嵌 > 其它 http(s) 字符串
+    private static List<string> CollectImageCandidates(string body)
+    {
+        var result = new List<string>();
+        if (string.IsNullOrWhiteSpace(body)) return result;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            WalkJson(doc.RootElement, result);
+        }
+        catch { /* 非 JSON：当作纯文本在调用方处理 */ }
+        return result;
+    }
+
+    private static void WalkJson(JsonElement el, List<string> outList)
+    {
+        switch (el.ValueKind)
+        {
+            case JsonValueKind.String:
+                var s = el.GetString();
+                if (!string.IsNullOrWhiteSpace(s)) AddCandidate(s, outList, hint: null);
+                break;
+            case JsonValueKind.Object:
+                foreach (var prop in el.EnumerateObject())
+                {
+                    if (ImageUrlKeys.Contains(prop.Name) && prop.Value.ValueKind == JsonValueKind.String)
+                        AddCandidate(prop.Value.GetString(), outList, hint: prop.Name);
+                    else
+                        WalkJson(prop.Value, outList);
+                }
+                break;
+            case JsonValueKind.Array:
+                foreach (var item in el.EnumerateArray()) WalkJson(item, outList);
+                break;
+        }
+    }
+
+    private static void AddCandidate(string? s, List<string> outList, string? hint)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return;
+        if (s.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
+        {
+            outList.Insert(0, s); // 内嵌图优先
+            return;
+        }
+        if (!IsHttpUrl(s)) return;
+        if (hint != null) outList.Insert(0, s); // 命中图片字段优先
+        else outList.Add(s);
     }
 
     private static bool IsHttpUrl(string value)
@@ -179,9 +283,10 @@ public class BackgroundRotationService : BackgroundService
             && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
     }
 
-    private static string DetectExt(HttpResponseMessage resp, string pick)
+    private static string DetectExt(string media, string pick)
     {
-        var media = resp.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() ?? "";
+        if (string.IsNullOrEmpty(media)) media = "";
+        else media = media.ToLowerInvariant();
         if (media.Contains("png")) return ".png";
         if (media.Contains("jpeg") || media.Contains("jpg")) return ".jpg";
         if (media.Contains("webp")) return ".webp";

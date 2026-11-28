@@ -8,8 +8,12 @@ import {
   clearOverrides,
   setMaxCoresForPercent,
   resolvePerfMode,
+  refreshWallpaperOnRotate,
 } from "../services/uxtuAdapter";
 import { isPageHidden, subscribeVisibility, initVisibility } from "../utils/visibility";
+
+// 壁纸轮换：记录已处理的 bgLastRotated 戳，避免遥测帧（250ms）重复触发刷新
+let _bgLastRotatedSeen = 0;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 共享 store：把原本「每次组件挂载各自实例化一份」的 useControlState
@@ -47,7 +51,9 @@ function makeInitialState() {
     uxtuParams: { ...FULL_PARAMS, ...fanDefaults },
     overrides: {},
     switching: false,
-    backendOnline: false,
+    // 三态：null=未知（启动中/尚未确认），true=在线，false=明确离线。
+    // 原为 false —— 前端一加载 1.5s 后必弹"后端服务未连接"，哪怕后端完全正常
+    backendOnline: null,
     profiles: [],
     currentProfile: null,
     platformInfo: { oem: 'Unknown', vendor: '', model: '', isElevated: null },
@@ -86,7 +92,7 @@ function getSnapshot() {
 }
 
 // ── 状态写入：唯一入口。产出新引用 + 处理联动副作用 + 触发一次监听 ──
-function setState(updater) {
+function setState(updater, { suppressModeSwitch = false } = {}) {
   const prev = state;
   const next = typeof updater === "function" ? updater(prev) : { ...prev, ...updater };
   if (next === prev) return;
@@ -116,7 +122,7 @@ function setState(updater) {
   }
 
   // 模式切换联动（原 useEffect([settings.mode])，跳过首次加载）
-  if (modeChanged && _bootstrapDone) startModeSwitch(next.settings.mode);
+  if (modeChanged && _bootstrapDone && !suppressModeSwitch) startModeSwitch(next.settings.mode);
   // 主题 → 后端（原 useEffect([theme])）
   if (themeChanged) saveUiState({ theme: next.theme }).catch(() => {});
 }
@@ -290,14 +296,28 @@ function connectSocket() {
         // 处理自动切换消息
         if (data.type === "auto_switch" && data.mode) {
           log("AutoSwitch", `收到自动切换请求: ${data.mode}`);
-          setState(prev =>
-            prev.settings.mode === data.mode ? prev : { ...prev, settings: { ...prev.settings, mode: data.mode } }
+          setState(
+            prev =>
+              prev.settings.mode === data.mode
+                ? prev
+                : {
+                    ...prev,
+                    settings: { ...prev.settings, mode: data.mode },
+                    currentProfile: prev.profiles.find(p => p.id === data.mode) || null,
+                  },
+            { suppressModeSwitch: data.applied === true }
           );
           return; // auto_switch 消息不包含遥测数据
         }
 
         // 处理遥测数据
         setState(prev => ({ ...prev, telemetry: { ...prev.telemetry, ...data } }));
+
+        // 壁纸自动轮换：后端在遥测帧里携带 bgLastRotated（Unix 秒），变化即刷新背景图
+        if (typeof data.bgLastRotated === "number" && data.bgLastRotated > 0 && data.bgLastRotated !== _bgLastRotatedSeen) {
+          _bgLastRotatedSeen = data.bgLastRotated;
+          refreshWallpaperOnRotate(data.bgLastRotated);
+        }
         // 自动同步 dGpuDirect 与实际 GPU mode（mode 1=独显→true，0/2→false）
         if (data.gpuMode != null) {
           const gpuMode = parseInt(data.gpuMode);
@@ -322,7 +342,8 @@ function connectSocket() {
 // ── Mock 模拟（后端不可用时，原 useEffect 逻辑）──
 function watchTelemetryMock() {
   const tick = () => {
-    if (state.backendOnline || isPageHidden()) return;
+    // 仅在明确离线且页面可见时才用模拟数据兜底；未知态（启动中）保持空数据
+    if (state.backendOnline !== false || isPageHidden()) return;
     if (_lastTick === null) _lastTick = Date.now();
     const now = Date.now();
     const dt = Math.max(0.5, Math.min(3, (now - (_lastTick || Date.now())) / 1000));

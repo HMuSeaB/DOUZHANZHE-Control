@@ -1,8 +1,17 @@
 # MEMORY.md — DOUZHANZHE-Control 项目长期记忆
 
-## 构建 / 发布流程（关键约定，2026-08-19 验证）
+## 开发流程：备份覆盖自动审计（2026-10-30 起，必读）
+
+- **打包第 [1.5/6] 步自动运行** `tools/audit-backup-coverage.ps1`：交叉核对「代码引用的 configDir 配置 × Program.cs backupCategories 分类 × 白名单」，**新增配置未入备份分类或白名单 → FAIL 中断构建**。
+- **流程**：加功能写了新配置文件 → 打包被 [1.5/6] 拦下 → 要么在 backupCategories 加分类（真用户数据必须备份），要么在脚本白名单写一行不备份理由（瞬态/机器相关/遗留）。**不要绕过**。
+- **坑**：tools 下 .ps1 含中文必须带 UTF-8 BOM（PS5.1 无 BOM 按 ANSI 解析中文必炸、报"哈希文本不完整"）。Write 工具默认无 BOM——写完用 `[IO.File]::WriteAllText($p,$c,[Text.UTF8Encoding]::new($true))` 补。
+- 备份分类现状（pre.18）：covers（封面图 base64）/sgdbkey（SGDB Key，前端默认不勾选）为新增；background 含 background.jpg 本体；dashboard-default.json 是死配置（SortableDashboard 已删）入白名单，孤儿端点 /api/default-config 待清理。
+
+## 构建 / 发布流程（关键约定，2026-08-19 验证；2026-10-30 修订）
 
 - **一键打包脚本**：`installer/build-installer.ps1 -Version <稳定号>`（如 `2.0.1`）。它内部调用 `deploy.ps1`（前端构建+同步 wwwroot）、`.NET publish`、Inno Setup 编译，末尾 `[6.5]` 调 `sync-repos.ps1`。
+- **Fork 与双远端约定**：`origin` 指向 `KanzakiK/DOUZHANZHE-Control.git`（上游）；`origin-fork` 指向 `HMuSeaB/DOUZHANZHE-Control.git`（当前分支 `fix/memory-v2-integration` 实际跟踪远端）。本地 `main` 始终保持为 `origin/main` 干净镜像，所有个人开发推送至 `origin-fork`。
+- **上游追平工具**：`tools/upstream-digest.ps1`（本地过滤同步脚本噪音生成摘要与冲突雷达）及 `.github/workflows/upstream-watch.yml`（定时自动同步并开 PR）。
 - **版本号约定**：`package.json` 始终保留 **base 版本**（如 `2.0.1`），预发布后缀（`-pre.1`）只写在 **CHANGELOG 顶部标题 + git tag**。脚本 `[0/6]` 会识别 CHANGELOG 顶部为预发布（`含 -`）且传入稳定号时不覆盖它。
 - **sync-repos.ps1 行为坑**：它**只在「工作树有未提交改动」时才提交**；对于已经 commit 但领先远程的提交，它**不会主动 push**。所以提交 changelog 后，必须手动：
   `git push origin feature/v2.0` 再 `git push origin v2.0.1-pre.1`（标签需单独 push，sync-repos 不推 tag）。
@@ -364,10 +373,9 @@ manifest → 直接跑报 `Permission denied`。
 | 远端 | 地址 | 角色 |
 |---|---|---|
 | `origin` | `git@github.com:KanzakiK/DOUZHANZHE-Control.git` | 主仓库 |
-| `origin-fork` | `git@github.com:HMuSeaB/DOUZHANZHE-Control.git` | fork，**当前分支的实际 upstream** |
+## 逐核 Curve Optimizer（2026-11-07 实现，2026-11-28 基线合流接入）
 
-- 分支 `fix/memory-v2-integration` 跟踪的是 **`origin-fork`**。
-  → 裸 `git push` 只推 fork；要同步主仓库必须显式 `git push origin <branch>`。
-- 推完务必用 `git ls-remote <remote> refs/heads/<branch>` 核对远端 SHA 与本地一致，
-  不能只看 push 输出（这个仓库有 git ref 静默丢失的历史）。
-- 本次（`68777d6`）只推了 `origin-fork`，用户未要求推 `origin`。
+- 全核 CO 与逐核 CO **互斥二选一**；范围 -30..0 mV，拓扑集中在 `server/hal/ISmuControl.cs` 的 `PerCoreCoTopology`，由 RSMU `0x06`/`0x07`（MP1 回退）及 `0xD5` 只读探针驱动，持久化复用 `SmuOverrides.PerCoreCo`（`profiles/*.json`）。
+- 合并后本分支在 `Program.cs` 中额外保留了 `SystemEvents.PowerModeChanged` 睡眠暂停与唤醒 `RestoreAllPerfSettings("PowerEvent")` 重放，配合 60s `ParameterGuard` 实现唤醒后逐核 CO 即时恢复。
+- **备份覆盖审计**：打包 `[1.5/6]` 自动运行 `tools/audit-backup-coverage.ps1`，新增配置文件必须纳入 `backupCategories` 或白名单。
+- **环境变量/PS1 编码约定**：`.ps1` 含中文务必使用 UTF-8 with BOM（避免 PowerShell 5.1 按 ANSI 解析出错）；本地手动构建建议传 `-p:AutoSync=false` 避免触发 `.csproj` 自动提交。

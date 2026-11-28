@@ -13,14 +13,13 @@
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 
 namespace Douzhanzhe.HAL;
 
 public sealed class HardwareAbstractionLayer : IDisposable
 {
     private readonly DriverBridge _io;
-    private byte _lastGpuTemp;
-    private DateTime _lastGpuTempTime = DateTime.MinValue;
 
     // System telemetry cache fields
     private byte _sgGpuUsage;
@@ -29,6 +28,7 @@ public sealed class HardwareAbstractionLayer : IDisposable
     private float _sgGpuVramUsed;
     private int _sgGpuMemMhz;
     private float _sgGpuPowerDrawW;
+    private byte _sgGpuTemp;
     private DateTime _sgGpuTime = DateTime.MinValue;
     private int _sgCpuPct;
     private DateTime _sgCpuTime = DateTime.MinValue;
@@ -36,8 +36,20 @@ public sealed class HardwareAbstractionLayer : IDisposable
     private bool _cpuTimesInit;
     private int _sgMemUsage, _sgMemTotal, _sgMemFreq;
     private DateTime _sgMemTime = DateTime.MinValue;
+    private DateTime _sgMemFreqTime = DateTime.MinValue;
     private int _sgDiskUsage, _sgDiskTotal, _sgDiskFree;
     private DateTime _sgDiskTime = DateTime.MinValue;
+
+    // 异步刷新状态：遥测热路径只读缓存，子进程采集放后台。
+    // nvidia-smi 单次启动 0.3~3s、PowerShell+CIM/Get-Disk 可达 5~15s，
+    // 放在属性读取路径会把 250ms 的遥测循环拖成数秒~数十秒一轮，
+    // 前端因此长时间停在"暂无实时数据"。
+    private readonly object _sgGpuLock = new();
+    private bool _sgGpuBusy;
+    private readonly object _sgMemLock = new();
+    private bool _sgMemBusy;
+    private readonly object _sgDiskLock = new();
+    private bool _sgDiskBusy;
 
     private string _sysModel = "";
     private string _cpuName = "";
@@ -195,40 +207,13 @@ public sealed class HardwareAbstractionLayer : IDisposable
         }
     }
 
-    /// <summary>GPU 温度 (摄氏度) — nvidia-smi</summary>
+    /// <summary>GPU 温度 (摄氏度) — 随 GPU 统计一并采集（同一个 nvidia-smi 查询），读取只取缓存</summary>
     public byte GpuTemperature
     {
         get
         {
-            if ((DateTime.UtcNow - _lastGpuTempTime).TotalSeconds < 2 && _lastGpuTemp > 0)
-                return _lastGpuTemp;
-
-            try
-            {
-                var psi = new ProcessStartInfo("nvidia-smi",
-                    "--query-gpu=temperature.gpu --format=csv,noheader,nounits")
-                {
-                    RedirectStandardOutput = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                };
-                using var proc = Process.Start(psi);
-                if (proc == null || !proc.WaitForExit(1500))
-                {
-                    try { proc?.Kill(); } catch { }
-                    return _lastGpuTemp > 0 ? _lastGpuTemp : (byte)0;
-                }
-                var line = proc.StandardOutput.ReadToEnd().Trim();
-                if (byte.TryParse(line, out var temp) && temp > 0)
-                {
-                    _lastGpuTemp = temp;
-                    _lastGpuTempTime = DateTime.UtcNow;
-                    return temp;
-                }
-            }
-            catch { /* nvidia-smi 不可用 */ }
-
-            return _lastGpuTemp > 0 ? _lastGpuTemp : (byte)0;
+            RefreshGpu();
+            return _sgGpuTemp;
         }
     }
 
@@ -622,8 +607,15 @@ public sealed class HardwareAbstractionLayer : IDisposable
     {
         get
         {
-            if ((DateTime.UtcNow - _cpuFreqTime).TotalSeconds < 0.5 && _cpuFreqCache > 0) return _cpuFreqCache;
-            return GetCpuFreqDirect();
+            EnsureCpuFreqRefresh();
+            lock (_cpuFreqLock)
+            {
+                if (_cpuFreqCache > 0) return _cpuFreqCache;
+            }
+            // 缓存还没就绪（PerformanceCounter 首次读要初始化 PerfLib，冷启动实测 30s+）：
+            // 用内核快速查询给出即时值，避免前端长时间拿不到频率
+            var fast = QueryCpuFreqFast();
+            return fast > 0 ? fast : 2.4f;
         }
     }
 
@@ -631,6 +623,97 @@ public sealed class HardwareAbstractionLayer : IDisposable
     private DateTime _cpuFreqTime = DateTime.MinValue;
     private PerformanceCounter? _cpuFreqCounter;
     private float _cpuBaseFreqGhz;
+    private readonly object _cpuFreqLock = new();
+    private bool _cpuFreqBusy;
+
+    /// <summary>后台刷新 CPU 频率缓存（PerformanceCounter 首次初始化极慢，必须放后台）</summary>
+    private void EnsureCpuFreqRefresh()
+    {
+        if ((DateTime.UtcNow - _cpuFreqTime).TotalSeconds < 0.5 && _cpuFreqCache > 0) return;
+        lock (_cpuFreqLock)
+        {
+            if (_cpuFreqBusy) return;
+            if ((DateTime.UtcNow - _cpuFreqTime).TotalSeconds < 0.5 && _cpuFreqCache > 0) return;
+            _cpuFreqBusy = true;
+        }
+        _ = Task.Run(() =>
+        {
+            try { GetCpuFreqDirect(); }
+            catch { }
+            finally { lock (_cpuFreqLock) _cpuFreqBusy = false; }
+        });
+    }
+
+    // ---- 内核快速查询当前 CPU 频率（powrprof.dll）----
+    // POWER_INFORMATION_LEVEL: ProcessorInformation = 1
+    private const int ProcessorInformationLevel = 1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessorPowerInfo
+    {
+        public uint MaxMhz;
+        public uint CurrentMhz;
+        public uint MhzLimit;
+        public uint MaxIdleState;
+        public uint CurrentIdleState;
+    }
+
+    [DllImport("powrprof.dll", SetLastError = true)]
+    private static extern uint CallNtPowerInformation(
+        int informationLevel, int bufferLength, IntPtr inputBuffer, int inputBufferLength,
+        IntPtr outputBuffer, int outputBufferLength);
+
+    /// <summary>取系统活跃逻辑处理器总数（跨所有处理器组），失败退回 1</summary>
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern ushort GetActiveProcessorCount(ushort groupCount);
+
+    private static int GetActiveProcessorCountSafe()
+    {
+        try
+        {
+            const ushort AllProcessorGroups = 0xFFFF;
+            var n = GetActiveProcessorCount(AllProcessorGroups);
+            if (n > 0) return n;
+        }
+        catch { }
+        return Math.Max(1, Environment.ProcessorCount);
+    }
+
+    /// <summary>内核查询当前 CPU 频率（GHz），失败返回 0</summary>
+    private static float QueryCpuFreqFast()
+    {
+        try
+        {
+            // ProcessorInformation 需要按处理器数量精确分配缓冲区（每个逻辑处理器一份结构），
+            // 尺寸不符会返回 STATUS_INVALID_PARAMETER(0xC000000D)。
+            // 用 GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) 取真实值，
+            // Environment.ProcessorCount 受进程亲和性/组影响可能偏小。
+            int maxProcs = GetActiveProcessorCountSafe();
+            int structSize = Marshal.SizeOf<ProcessorPowerInfo>();
+            int size = structSize * maxProcs;
+            IntPtr buf = Marshal.AllocHGlobal(size);
+            try
+            {
+                if (CallNtPowerInformation(ProcessorInformationLevel, size, IntPtr.Zero, 0, buf, size) == 0)
+                {
+                    float best = 0;
+                    for (int i = 0; i < maxProcs; i++)
+                    {
+                        var r = Marshal.PtrToStructure<ProcessorPowerInfo>(buf + i * structSize);
+                        // CurrentMhz 偶尔为 0（低功耗态），退用 MaxMhz（标称频率）
+                        uint mhz = r.CurrentMhz > 0 ? r.CurrentMhz : r.MaxMhz;
+                        if (mhz > 0) { best = mhz / 1000f; break; }
+                    }
+                    if (best > 0) return best;
+                }
+                // 调用失败（如缓冲区尺寸与系统不匹配）→ 静默退回调用方兜底值
+            }
+            finally { Marshal.FreeHGlobal(buf); }
+        }
+        catch { }
+        return 0;
+    }
+
     private float GetCpuFreqDirect()
     {
         try
@@ -661,7 +744,7 @@ public sealed class HardwareAbstractionLayer : IDisposable
                             }
                         };
                         proc.Start();
-                        if (proc.WaitForExit(3000))
+                        if (proc.WaitForExit(10000))
                         {
                             var line = proc.StandardOutput.ReadToEnd().Trim();
                             if (int.TryParse(line, out var mhz) && mhz > 0)
@@ -683,6 +766,65 @@ public sealed class HardwareAbstractionLayer : IDisposable
 
     public int CpuCores => Environment.ProcessorCount;
 
+    // ---- CPU 静态信息（Win32_Processor 直查，进程生命周期缓存一次；CPU 规格不会变）----
+    private static readonly object _cpuStaticLock = new();
+    private static (int Threads, int BaseFreqMHz, int L3CacheMB, double BoostGHz)? _cpuStatic;
+
+    // 最大睿频查询表：睿频上限是固定规格值（非浮动），按 CPU 型号查表。
+    // 仅收录斗战者战 7000/7000P/7000X 实际在售的 5 个 SKU（lecoo.com 官网 + AMD/Intel ARK 核实）：
+    //   AMD   8940HX→5.3 / 8945HX→5.4（战7000 N176-8940/8945、战7000P N161AG）
+    //   Intel 13645HX→4.9（战7000 N176B）/ 245HX→5.1、251HX→5.1（战7000P N161BG、战7000X）
+    // 新机型在此加一行即可。
+    private static readonly (string Model, double BoostGHz)[] BoostTable =
+    {
+        ("8945HX", 5.4), ("8940HX", 5.3),
+        ("13645HX", 4.9), ("251HX", 5.1), ("245HX", 5.1),
+    };
+
+    private static (int, int, int, double) GetCpuStatic()
+    {
+        lock (_cpuStaticLock)
+        {
+            if (_cpuStatic != null) return _cpuStatic.Value;
+            int threads = 0, maxFreq = 0, l3MB = 0;
+            double boostGHz = 0;
+            try
+            {
+                using var searcher = new System.Management.ManagementObjectSearcher(
+                    "SELECT NumberOfLogicalProcessors, MaxClockSpeed, L3CacheSize, Name FROM Win32_Processor");
+                foreach (var o in searcher.Get())
+                {
+                    threads = Convert.ToInt32(o["NumberOfLogicalProcessors"]);
+                    maxFreq = Convert.ToInt32(o["MaxClockSpeed"]);
+                    if (o["L3CacheSize"] != null) l3MB = Convert.ToInt32(o["L3CacheSize"]) / 1024; // KB → MB
+                    var name = o["Name"]?.ToString() ?? "";
+                    foreach (var (model, ghz) in BoostTable)
+                    {
+                        if (name.Contains(model, StringComparison.OrdinalIgnoreCase))
+                        {
+                            boostGHz = ghz;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            catch { }
+            _cpuStatic = (threads, maxFreq, l3MB, boostGHz);
+            return _cpuStatic.Value;
+        }
+    }
+
+    /// <summary>逻辑处理器数（线程）。0 = 查询失败</summary>
+    public int CpuThreads => GetCpuStatic().Item1;
+    /// <summary>标称基础频率 MHz（Win32_Processor.MaxClockSpeed，即设备管理器显示的额定值）。0 = 查询失败</summary>
+    public int CpuBaseFreqMHz => GetCpuStatic().Item2;
+    /// <summary>三级缓存 MB。0 = 查询失败</summary>
+    public int CpuL3CacheMB => GetCpuStatic().Item3;
+    /// <summary>最大睿频 GHz（按 CPU 型号查表，固定规格值）。0 = 表外型号</summary>
+    public double CpuBoostGHz => GetCpuStatic().Item4;
+
+
     public byte GpuUsage { get { RefreshGpu(); return _sgGpuUsage; } }
     public float GpuFreq { get { RefreshGpu(); return _sgGpuFreq; } }
     public uint GpuVram { get { RefreshGpu(); return _sgGpuVram; } }
@@ -693,6 +835,23 @@ public sealed class HardwareAbstractionLayer : IDisposable
     private void RefreshGpu()
     {
         if ((DateTime.UtcNow - _sgGpuTime).TotalSeconds < 2) return;
+        lock (_sgGpuLock)
+        {
+            if (_sgGpuBusy) return;
+            if ((DateTime.UtcNow - _sgGpuTime).TotalSeconds < 2) return;
+            _sgGpuBusy = true;
+        }
+        // nvidia-smi 采集放后台：单次 0.3~3s，放读取路径会拖慢遥测循环
+        _ = Task.Run(() =>
+        {
+            try { RefreshGpuCore(); }
+            finally { lock (_sgGpuLock) _sgGpuBusy = false; }
+        });
+    }
+
+    /// <summary>GPU 统计采集（实际执行体，耗时较长，由 RefreshGpu 放到后台线程调用）</summary>
+    private void RefreshGpuCore()
+    {
         try
         {
             using var p = new Process
@@ -700,14 +859,15 @@ public sealed class HardwareAbstractionLayer : IDisposable
                 StartInfo = new ProcessStartInfo
                 {
                     FileName = "nvidia-smi",
-                    Arguments = "--query-gpu=utilization.gpu,clocks.current.graphics,memory.total,memory.used,clocks.current.memory,power.draw --format=csv,noheader,nounits",
+                    // 温度一并查询：单独再起一次 nvidia-smi 必然超时（此前 GPU 温度恒为 0）
+                    Arguments = "--query-gpu=utilization.gpu,clocks.current.graphics,memory.total,memory.used,clocks.current.memory,power.draw,temperature.gpu --format=csv,noheader,nounits",
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
                     CreateNoWindow = true
                 }
             };
             p.Start();
-            if (!p.WaitForExit(3000)) { p.Kill(); return; }
+            if (!p.WaitForExit(15000)) { p.Kill(); return; }
             var parts = p.StandardOutput.ReadToEnd().Trim().Split(',');
             if (parts.Length >= 4)
             {
@@ -719,6 +879,13 @@ public sealed class HardwareAbstractionLayer : IDisposable
                 if (float.TryParse(parts[3].Trim(), out var u)) _sgGpuVramUsed = (float)(u / 1024.0);
                 if (parts.Length >= 5 && int.TryParse(parts[4].Trim(), out var mm)) _sgGpuMemMhz = mm;
                 if (parts.Length >= 6 && float.TryParse(parts[5].Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var pw)) _sgGpuPowerDrawW = pw;
+                // 温度：nvidia-smi 返回带小数（如 60.28），必须按 float 解析再取整，
+                // 否则 byte.TryParse 失败 → GPU 温度恒为 0
+                if (parts.Length >= 7
+                    && float.TryParse(parts[6].Trim(), System.Globalization.NumberStyles.Float,
+                                      System.Globalization.CultureInfo.InvariantCulture, out var gt)
+                    && gt > 0)
+                    _sgGpuTemp = (byte)Math.Clamp(Math.Round(gt), 0, 255);
                 _sgGpuTime = DateTime.UtcNow;
             }
         }
@@ -729,28 +896,76 @@ public sealed class HardwareAbstractionLayer : IDisposable
     public int MemoryTotalGB { get { RefreshMem(); return _sgMemTotal; } }
     public int MemoryFreq { get { RefreshMem(); return _sgMemFreq; } }
 
+    // ---- 内存总量/占用：内核 API，微秒级 ----
+    // 此前用 PowerShell + Get-CimInstance 取，实测单次要 15.8 秒（机器负载高时更久），
+    // 放在遥测热路径上必然超时 → 内存一直显示 0/0GB。改用 GlobalMemoryStatusEx。
+    [StructLayout(LayoutKind.Sequential)]
+    private class MEMORYSTATUSEX
+    {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
+
     private void RefreshMem()
     {
-        if ((DateTime.UtcNow - _sgMemTime).TotalSeconds < 2) return;
+        // 1) 总量与占用率：内核调用，每次都做（微秒级）
+        try
+        {
+            var ms = new MEMORYSTATUSEX();
+            ms.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+            if (GlobalMemoryStatusEx(ms) && ms.ullTotalPhys > 0)
+            {
+                _sgMemTotal = (int)Math.Round(ms.ullTotalPhys / (1024.0 * 1024.0 * 1024.0));
+                _sgMemUsage = (int)Math.Round((1.0 - (double)ms.ullAvailPhys / ms.ullTotalPhys) * 100);
+                _sgMemTime = DateTime.UtcNow;
+            }
+        }
+        catch { }
+
+        // 2) 内存频率：需要 WMI（慢，15s+），只偶尔取一次，放后台且不阻塞
+        if (_sgMemFreq > 0 && (DateTime.UtcNow - _sgMemFreqTime).TotalSeconds < 600) return;
+        lock (_sgMemLock)
+        {
+            if (_sgMemBusy) return;
+            _sgMemBusy = true;
+        }
+        _ = Task.Run(() =>
+        {
+            try { RefreshMemFreqCore(); }
+            finally { lock (_sgMemLock) _sgMemBusy = false; }
+        });
+    }
+
+    /// <summary>仅取内存频率（WMI，耗时长，由 RefreshMem 放到后台线程调用）</summary>
+    private void RefreshMemFreqCore()
+    {
         try
         {
             var psi = new ProcessStartInfo("powershell",
-                "-NoProfile -Command \"$totalKB = (Get-CimInstance Win32_PhysicalMemory | Measure-Object -Property Capacity -Sum).Sum / 1KB; $os = Get-CimInstance Win32_OperatingSystem; $freq = (Get-CimInstance Win32_PerfFormattedData_Counters_MemoryPerformance -ErrorAction SilentlyContinue).MemoryClock; if (-not $freq) { $freq = (Get-CimInstance Win32_PhysicalMemory | Select-Object -First 1).ConfiguredClockSpeed }; Write-Output ('{0},{1},{2}' -f $totalKB, $os.FreePhysicalMemory, $freq)\"")
+                "-NoProfile -Command \"(Get-CimInstance Win32_PhysicalMemory | Select-Object -First 1).ConfiguredClockSpeed\"")
             {
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 CreateNoWindow = true
             };
             using var p = Process.Start(psi);
-            if (p == null || !p.WaitForExit(3000)) { p?.Kill(); return; }
-            var parts = p.StandardOutput.ReadToEnd().Trim().Split(',');
-            if (parts.Length >= 3 && long.TryParse(parts[0], out var total) && total > 0)
+            if (p == null || !p.WaitForExit(30000)) { p?.Kill(); return; }
+            var line = p.StandardOutput.ReadToEnd().Trim();
+            if (int.TryParse(line, out var mhz) && mhz > 0)
             {
-                _sgMemTotal = (int)Math.Round(total / 1024.0 / 1024.0);
-                if (long.TryParse(parts[1], out var free))
-                    _sgMemUsage = (int)Math.Round((1.0 - (double)free / total) * 100);
-                int.TryParse(parts[2], out _sgMemFreq);
-                _sgMemTime = DateTime.UtcNow;
+                _sgMemFreq = mhz;
+                _sgMemFreqTime = DateTime.UtcNow;
             }
         }
         catch { }
@@ -763,6 +978,23 @@ public sealed class HardwareAbstractionLayer : IDisposable
     private void RefreshDisk()
     {
         if ((DateTime.UtcNow - _sgDiskTime).TotalSeconds < 5) return;
+        lock (_sgDiskLock)
+        {
+            if (_sgDiskBusy) return;
+            if ((DateTime.UtcNow - _sgDiskTime).TotalSeconds < 5) return;
+            _sgDiskBusy = true;
+        }
+        // 采集放后台：Get-Disk + WMI ASSOCIATORS 冷启动可达 5~15s
+        _ = Task.Run(() =>
+        {
+            try { RefreshDiskCore(); }
+            finally { lock (_sgDiskLock) _sgDiskBusy = false; }
+        });
+    }
+
+    /// <summary>磁盘容量采集（实际执行体，耗时较长，由 RefreshDisk 放到后台线程调用）</summary>
+    private void RefreshDiskCore()
+    {
         try
         {
             long total = 0, used = 0;
@@ -781,7 +1013,7 @@ public sealed class HardwareAbstractionLayer : IDisposable
             })
             {
                 p.Start();
-                if (!p.WaitForExit(5000)) { p.Kill(); return; }
+                if (!p.WaitForExit(20000)) { p.Kill(); return; }
                 var reader = p.StandardOutput.ReadToEnd();
                 foreach (var line in reader.Split(new[] { '\r', '\n' }, System.StringSplitOptions.RemoveEmptyEntries))
                 {
