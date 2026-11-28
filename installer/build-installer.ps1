@@ -1,4 +1,4 @@
-# build-installer.ps1 - 一键构建 + 打包安装程序
+﻿# build-installer.ps1 - 一键构建 + 打包安装程序
 # 用法: .\build-installer.ps1 [-Version "1.3.0"]
 #
 # 前置要求:

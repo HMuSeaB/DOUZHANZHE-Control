@@ -47,7 +47,7 @@ if ($listener) {
     }
     Write-Ok "port $DevPort is free, starting dev API ..."
     if (Test-Path $DevApiExe) {
-        Start-Process -FilePath $DevApiExe -ArgumentList "--urls=http://127.0.0.1:$DevPort" -WorkingDirectory $DevApiDir -WindowStyle Hidden
+        Start-Process -FilePath $DevApiExe -ArgumentList "--urls=http://127.0.0.1:$DevPort" -WorkingDirectory $DevApiDir -Verb RunAs -WindowStyle Hidden
     } else {
         Start-Process -FilePath 'dotnet' -ArgumentList @($DevApiDll, "--urls=http://127.0.0.1:$DevPort") -WorkingDirectory $DevApiDir -WindowStyle Hidden
     }
