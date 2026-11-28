@@ -28,20 +28,24 @@ public sealed class CpuPowerController : IDisposable
     // Processor performance boost mode (标准 Windows)
     private const string SET_PERF_BOOST = "be337238-0d82-4146-a960-4f3749d470c7";
 
-    // Processor maximum state % (标准 Windows)
-    private const string SET_PROC_MAX_STATE = "0cc5b647-c1df-4637-891a-dec35c318583";
+    // 最大处理器状态 % (PROCTHROTTLEMAX，标准 Windows)
+    private const string SET_PROC_MAX_STATE = "bc5038f7-23e0-4960-96da-33abaf5935ec";
 
-    // Processor minimum state % (标准 Windows)
+    // 处理器性能核心放置最小核心数量 % (CPMINCORES，设为 100 会禁止核心休止)
+    private const string SET_CORE_PARK_MIN = "0cc5b647-c1df-4637-891a-dec35c318583";
+
+    // Processor minimum state % (PROCTHROTTLEMIN，标准 Windows)
     private const string SET_PROC_MIN_STATE = "893dee8e-2bef-41e0-89c6-b55d0929964c";
 
-    // Processor power throttling max (标准 Windows)
+    // Processor autonomous mode (PERFAUTONOMOUS，标准 Windows)
     private const string SET_PROC_THROTTLE_MAX = "8baa4a8a-14c6-4451-8e8b-14bdbd197537";
 
-    // Processor hardware threading (标准 Windows)
+    // 处理器性能核心放置最大核心数量 % (CPMAXCORES，标准 Windows)
     private const string SET_PROC_HW_THREADING = "ea062031-0e34-4ff1-9b6d-eb1059334028";
 
-    // Processor idle demotion (标准 Windows)
-    private const string SET_PROC_IDLE_DEMOTION = "36687f9e-e3a5-4dbf-b1dc-15eb381c6863";
+    // 处理器能源性能首选项策略 (PERFEPP / PERFEPP1，0%=纯性能，100%=极度节能)
+    private const string SET_PERF_EPP = "36687f9e-e3a5-4dbf-b1dc-15eb381c6863";
+    private const string SET_PERF_EPP1 = "36687f9e-e3a5-4dbf-b1dc-15eb381c6864";
 
     /// <summary>
     /// Ryzen 9 8940HX 基础频率 (WMI MaxClockSpeed ≈ 2401 MHz)
@@ -83,17 +87,18 @@ public sealed class CpuPowerController : IDisposable
         await DisableOverlayAsync();
         if (enabled)
         {
-            // 恢复正常: 允许频率根据负载动态调节
+            // 恢复正常: 允许频率根据负载动态调节，同时允许性能核心正常休止避免轻载高温
             await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PROC_MIN_STATE, "5");
             await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PROC_MAX_STATE, "100");
+            await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_CORE_PARK_MIN, "5");
             await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PERF_BOOST, "2");
         }
         else
         {
-            // 锁频模式: min=max=100% 强制 CPU 始终运行在最高可用频率
-            // 不动 freq_limit — 用户可通过频率限制滑块设定想要的锁定频率
+            // 锁频模式: min=max=100% 且禁止核心休止，强制 CPU 始终运行在最高可用频率
             await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PROC_MIN_STATE, "100");
             await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PROC_MAX_STATE, "100");
+            await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_CORE_PARK_MIN, "100");
             await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PERF_BOOST, "2");
         }
         await Task.Delay(50);
@@ -102,7 +107,7 @@ public sealed class CpuPowerController : IDisposable
 
     /// <summary>
     /// 设置 CPU 核心数限制 (0-100%)
-    /// 设为 100 表示无限制
+    /// 设为 100 表示无限制（恢复允许核心休止 5%）
     /// </summary>
     public async Task SetCoreLimitAsync(int percent)
     {
@@ -111,10 +116,25 @@ public sealed class CpuPowerController : IDisposable
         var scheme = GetActiveScheme();
         await DisableOverlayAsync();
         var val = percent.ToString();
-        // 蛟龙同款: 3 个参数同时设置
+        var parkMin = percent >= 100 ? "5" : val;
         await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PROC_THROTTLE_MAX, val);
-        await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PROC_MAX_STATE, val);
+        await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_CORE_PARK_MIN, parkMin);
         await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PROC_HW_THREADING, val);
+        await Task.Delay(50);
+        await SetActiveSchemeAsync(scheme);
+    }
+
+    /// <summary>
+    /// 设置交流插电处理器能源性能首选项 PERFEPP (0%=纯性能，40~50%=温和均衡降温，100%=极度节能)
+    /// </summary>
+    public async Task SetEppAsync(int percent)
+    {
+        int clamped = Math.Clamp(percent, 0, 100);
+        int effClamped = Math.Clamp(clamped + 5, 0, 100);
+        var scheme = GetActiveScheme();
+        await DisableOverlayAsync();
+        await RunPowerCfgAsync($"/setacvalueindex {scheme} {SUB_PROCESSOR} {SET_PERF_EPP} {clamped}");
+        await RunPowerCfgAsync($"/setacvalueindex {scheme} {SUB_PROCESSOR} {SET_PERF_EPP1} {effClamped}");
         await Task.Delay(50);
         await SetActiveSchemeAsync(scheme);
     }
@@ -128,8 +148,9 @@ public sealed class CpuPowerController : IDisposable
         await DisableOverlayAsync();
         // 频率限制归零 (取消)
         await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PROC_FREQ_LIMIT, "0");
-        // 睿频启用 (激进模式)
+        // 睿频启用 (允许动态调频与核心休止)
         await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PROC_MIN_STATE, "0");
+        await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_CORE_PARK_MIN, "5");
         await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PERF_BOOST, "2");
         // 核心数 100%
         await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PROC_THROTTLE_MAX, "100");
@@ -140,12 +161,9 @@ public sealed class CpuPowerController : IDisposable
     }
 
     /// <summary>
-    /// 批量应用 CPU 三个参数（频率限制 / 睿频 / 核心数）在单个电源方案往返内完成。
-    /// 相比逐一调用 SetFreqLimitAsync/SetTurboAsync/SetCoreLimitAsync，只做一次
-    /// GetActiveScheme + DisableOverlay + SetActiveScheme，减少模式切换时 ~8 次多余的
-    /// powercfg 子进程与两次固定延时。仅写入传值非空的参数，语义与逐一调用完全一致。
+    /// 批量应用 CPU 参数（频率限制 / 睿频 / 核心数 / EPP）在单个电源方案往返内完成。
     /// </summary>
-    public async Task ApplyCpuAsync(int? freqLimitMhz, bool? turboEnabled, int? coreLimitPercent)
+    public async Task ApplyCpuAsync(int? freqLimitMhz, bool? turboEnabled, int? coreLimitPercent, int? eppPercent = null)
     {
         if (freqLimitMhz.HasValue && freqLimitMhz.Value < 0) throw new ArgumentOutOfRangeException(nameof(freqLimitMhz));
         if (coreLimitPercent.HasValue && (coreLimitPercent.Value < 0 || coreLimitPercent.Value > 100)) throw new ArgumentOutOfRangeException(nameof(coreLimitPercent));
@@ -158,20 +176,30 @@ public sealed class CpuPowerController : IDisposable
 
         if (turboEnabled.HasValue)
         {
-            // 同 SetTurboAsync：启用=min5/max100/boost2；禁用(锁频)=min100/max100/boost2
             var min = turboEnabled.Value ? "5" : "100";
+            var parkMin = turboEnabled.Value ? "5" : "100";
             await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PROC_MIN_STATE, min);
             await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PROC_MAX_STATE, "100");
+            if (!coreLimitPercent.HasValue)
+                await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_CORE_PARK_MIN, parkMin);
             await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PERF_BOOST, "2");
         }
 
         if (coreLimitPercent.HasValue)
         {
-            // 同 SetCoreLimitAsync：蛟龙同款 3 参数同设
             var val = coreLimitPercent.Value.ToString();
+            var parkMin = coreLimitPercent.Value >= 100 ? "5" : val;
             await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PROC_THROTTLE_MAX, val);
-            await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PROC_MAX_STATE, val);
+            await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_CORE_PARK_MIN, parkMin);
             await SetPowerValueAsync(scheme, SUB_PROCESSOR, SET_PROC_HW_THREADING, val);
+        }
+
+        if (eppPercent.HasValue)
+        {
+            int clamped = Math.Clamp(eppPercent.Value, 0, 100);
+            int effClamped = Math.Clamp(clamped + 5, 0, 100);
+            await RunPowerCfgAsync($"/setacvalueindex {scheme} {SUB_PROCESSOR} {SET_PERF_EPP} {clamped}");
+            await RunPowerCfgAsync($"/setacvalueindex {scheme} {SUB_PROCESSOR} {SET_PERF_EPP1} {effClamped}");
         }
 
         await Task.Delay(50);
@@ -193,8 +221,8 @@ public sealed class CpuPowerController : IDisposable
             else
                 status.TurboEnabled = true;
 
-            // 读取核心数限制
-            var coreStr = QueryPowerValue(SUB_PROCESSOR, SET_PROC_MAX_STATE);
+            // 读取核心数限制 (CPMAXCORES)
+            var coreStr = QueryPowerValue(SUB_PROCESSOR, SET_PROC_HW_THREADING);
             if (int.TryParse(coreStr, out var core))
                 status.CoreLimitPercent = core;
 
@@ -202,6 +230,11 @@ public sealed class CpuPowerController : IDisposable
             var freqStr = QueryPowerValue(SUB_PROCESSOR, SET_PROC_FREQ_LIMIT);
             if (int.TryParse(freqStr, out var freq))
                 status.FreqLimitMhz = freq;
+
+            // 读取交流 PERFEPP 偏好
+            var eppStr = QueryPowerValue(SUB_PROCESSOR, SET_PERF_EPP);
+            if (int.TryParse(eppStr, out var epp))
+                status.EppPercent = epp;
 
             status.Available = true;
         }
@@ -311,4 +344,5 @@ public struct CpuPowerStatus
     public bool TurboEnabled;
     public int CoreLimitPercent;  // 0-100
     public int FreqLimitMhz;     // 0 = 无限制
+    public int? EppPercent;      // 0-100
 }

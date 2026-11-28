@@ -480,14 +480,16 @@ int RestoreCpuAndPowerPlan(string tag, PerformanceOverrides o)
         int? freq = o.Cpu.FreqLimitMhz.HasValue ? o.Cpu.FreqLimitMhz.Value : (int?)null;
         bool? turbo = o.Cpu.TurboEnabled.HasValue ? o.Cpu.TurboEnabled.Value : (bool?)null;
         int? core = (o.Cpu.CoreLimitPercent.HasValue && o.Cpu.CoreLimitPercent.Value > 0) ? o.Cpu.CoreLimitPercent.Value : (int?)null;
-        if (freq.HasValue || turbo.HasValue || core.HasValue)
+        int? epp = o.Cpu.EppPercent.HasValue ? o.Cpu.EppPercent.Value : (int?)null;
+        if (freq.HasValue || turbo.HasValue || core.HasValue || epp.HasValue)
         {
             try
             {
-                cpu.ApplyCpuAsync(freq, turbo, core).GetAwaiter().GetResult();
+                cpu.ApplyCpuAsync(freq, turbo, core, epp).GetAwaiter().GetResult();
                 if (freq.HasValue) { restored++; Log($"[{tag}] CPU freq limit → {freq.Value} MHz"); }
                 if (turbo.HasValue) { restored++; Log($"[{tag}] CPU turbo → {turbo.Value}"); }
                 if (core.HasValue) { restored++; Log($"[{tag}] CPU core limit → {core.Value}%"); }
+                if (epp.HasValue) { restored++; Log($"[{tag}] CPU PERFEPP → {epp.Value}%"); }
             }
             catch (Exception ex) { Log($"[{tag}] CPU apply failed (batched): {ex.Message}"); }
         }
@@ -1692,6 +1694,18 @@ app.MapGet("/api/diagnostics/health", (HardwareAbstractionLayer hal, WmiInterfac
 // ---- Fan Curve (自定义散热曲线) ----
 var _fanCurveSvc = app.Services.GetRequiredService<FanCurveService>();
 _fanCurveSvc.LoadConfig(); // 启动时加载已保存的曲线
+if (_fanCurveSvc.AutoStart)
+{
+    try
+    {
+        _fanCurveSvc.Start();
+        Log("[FanCurve] 已按持久化配置自动启用自定义散热曲线");
+    }
+    catch (Exception ex)
+    {
+        Log($"[FanCurve] 自动启用失败: {ex.Message}");
+    }
+}
 
 app.MapGet("/api/fan-curve/status", (FanCurveService svc) =>
 {
@@ -1699,6 +1713,7 @@ app.MapGet("/api/fan-curve/status", (FanCurveService svc) =>
     {
         ok = true,
         active = svc.Active,
+        autoStart = svc.AutoStart,
         intervalMs = svc.IntervalMs,
         hysteresisC = svc.HysteresisC,
         points = svc.Points.Select(p => new { temp = p.Temp, largeRpm = p.LargeRpm, smallRpm = p.SmallRpm }),
@@ -1712,9 +1727,9 @@ app.MapPost("/api/fan-curve/save", (FanCurveService svc, FanCurveSaveRequest req
         if (req.Points == null || req.Points.Count < 2)
             return Results.Json(new { ok = false, error = "至少需要 2 个曲线点" });
         var points = req.Points.Select(p => new FanCurvePoint(p.Temp, p.LargeRpm, p.SmallRpm)).ToList();
-        svc.SetPoints(points, req.IntervalMs, req.HysteresisC);
+        svc.SetPoints(points, req.IntervalMs, req.HysteresisC, req.AutoStart);
         svc.SaveConfig();
-        return Results.Json(new { ok = true });
+        return Results.Json(new { ok = true, autoStart = svc.AutoStart });
     }
     catch (Exception ex)
     {
@@ -1726,8 +1741,8 @@ app.MapPost("/api/fan-curve/start", (FanCurveService svc, FanCurveStartRequest? 
 {
     try
     {
-        svc.Start(req?.IntervalMs, req?.HysteresisC);
-        return Results.Json(new { ok = true });
+        svc.Start(req?.IntervalMs, req?.HysteresisC, persistAutoStart: req?.PersistAutoStart ?? true);
+        return Results.Json(new { ok = true, autoStart = svc.AutoStart });
     }
     catch (Exception ex)
     {
@@ -1739,8 +1754,21 @@ app.MapPost("/api/fan-curve/stop", (FanCurveService svc) =>
 {
     try
     {
-        svc.Stop();
-        return Results.Json(new { ok = true });
+        svc.Stop(persistAutoStart: true);
+        return Results.Json(new { ok = true, autoStart = svc.AutoStart });
+    }
+    catch (Exception ex)
+    {
+        return Results.Json(new { ok = false, error = ex.Message });
+    }
+});
+
+app.MapPost("/api/fan-curve/auto-start", (FanCurveService svc, FanCurveAutoStartRequest req) =>
+{
+    try
+    {
+        svc.SetAutoStart(req.Enabled);
+        return Results.Json(new { ok = true, autoStart = svc.AutoStart });
     }
     catch (Exception ex)
     {
@@ -1960,7 +1988,8 @@ app.MapGet("/api/cpu/status", (CpuPowerController cpu) =>
             ok = s.Available,
             turboEnabled = s.TurboEnabled,
             coreLimitPercent = s.CoreLimitPercent,
-            freqLimitMhz = s.FreqLimitMhz
+            freqLimitMhz = s.FreqLimitMhz,
+            eppPercent = s.EppPercent
         });
     }
     catch (Exception ex)
@@ -2019,6 +2048,24 @@ app.MapPost("/api/cpu/core-limit", async (CpuPowerController cpu, CpuCoreLimitRe
     catch (Exception ex)
     {
         Log($"[cpu/core-limit] ✗ {ex.Message}");
+        return Results.Json(new { ok = false, error = ex.Message });
+    }
+});
+
+app.MapPost("/api/cpu/epp", async (CpuPowerController cpu, CpuEppRequest req, string? mode = null) =>
+{
+    try
+    {
+        var badMode = RejectUnknownMode(mode);
+        if (badMode != null) return badMode;
+        Log($"[cpu/epp] ← percent={req.Percent}");
+        await cpu.SetEppAsync(req.Percent);
+        SavePerfOverrides(o => o.Cpu.EppPercent = Math.Clamp(req.Percent, 0, 100), mode);
+        return Results.Json(new { ok = true });
+    }
+    catch (Exception ex)
+    {
+        Log($"[cpu/epp] ✗ {ex.Message}");
         return Results.Json(new { ok = false, error = ex.Message });
     }
 });
@@ -2149,6 +2196,7 @@ app.MapPost("/api/overrides/clear", async (ClearOverridesRequest req, ProfileSer
             if (fields.Contains("cpuFreqLimitMhz")) o.Cpu.FreqLimitMhz = null;
             if (fields.Contains("cpuTurboDisabled")) o.Cpu.TurboEnabled = null;
             if (fields.Contains("cpuCoreLimit")) o.Cpu.CoreLimitPercent = null;
+            if (fields.Contains("cpuEppPercent")) o.Cpu.EppPercent = null;
             if (fields.Contains("cpuPowerPlan")) o.PowerPlan = null;
             if (fields.Contains("gpuCoreFreqMhz") || fields.Contains("gpuFreqLimitEnabled"))
             {
@@ -3470,6 +3518,9 @@ public record CpuTurboRequest(
 public record CpuCoreLimitRequest(
     [property: JsonPropertyName("percent")] int Percent  // 0-100
 );
+public record CpuEppRequest(
+    [property: JsonPropertyName("percent")] int Percent  // 0-100
+);
 public record UiState(string? Theme, string? AccentColor)
 {
     public UiState() : this((string?)null, (string?)null) { }
@@ -3487,7 +3538,8 @@ public record DefaultConfig(string[]? Order, string[]? Hidden)
 public record FanCurveSaveRequest(
     [property: System.Text.Json.Serialization.JsonPropertyName("points")] List<FanCurvePointDto>? Points,
     [property: System.Text.Json.Serialization.JsonPropertyName("intervalMs")] int? IntervalMs,
-    [property: System.Text.Json.Serialization.JsonPropertyName("hysteresisC")] int? HysteresisC
+    [property: System.Text.Json.Serialization.JsonPropertyName("hysteresisC")] int? HysteresisC,
+    [property: System.Text.Json.Serialization.JsonPropertyName("autoStart")] bool? AutoStart = null
 );
 public record FanCurvePointDto(
     [property: System.Text.Json.Serialization.JsonPropertyName("temp")] int Temp,
@@ -3496,7 +3548,11 @@ public record FanCurvePointDto(
 );
 public record FanCurveStartRequest(
     [property: System.Text.Json.Serialization.JsonPropertyName("intervalMs")] int? IntervalMs,
-    [property: System.Text.Json.Serialization.JsonPropertyName("hysteresisC")] int? HysteresisC
+    [property: System.Text.Json.Serialization.JsonPropertyName("hysteresisC")] int? HysteresisC,
+    [property: System.Text.Json.Serialization.JsonPropertyName("persistAutoStart")] bool? PersistAutoStart = null
+);
+public record FanCurveAutoStartRequest(
+    [property: System.Text.Json.Serialization.JsonPropertyName("enabled")] bool Enabled
 );
 
 // ---- 性能设置持久化模型 ----

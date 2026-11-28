@@ -64,6 +64,7 @@ public sealed class FanCurveService : IDisposable
     public bool Active => _active;
     public int IntervalMs => _intervalMs;
     public int HysteresisC => _hysteresisC;
+    public bool AutoStart { get; private set; }
     public volatile bool TurboActive;
 
     /// <summary>
@@ -176,8 +177,13 @@ public sealed class FanCurveService : IDisposable
 
     // ── 启停控制 ──
 
-    public void Start(int? intervalMs = null, int? hysteresisC = null)
+    public void Start(int? intervalMs = null, int? hysteresisC = null, bool persistAutoStart = false)
     {
+        if (persistAutoStart && !AutoStart)
+        {
+            AutoStart = true;
+            SaveConfig();
+        }
         if (_active) return;
 
         // 每次启动都从 fan-curve.json 加载最新配置（曲线点 + 间隔 + 回差）
@@ -212,12 +218,17 @@ public sealed class FanCurveService : IDisposable
         // 启动时写一次 ITSM，让 EC 接受曲线对应的模式区间
         _hal.WriteEcPort(0xE4, _itsmCurveMode);
 
-        _log.LogInformation("[FanCurve] 自定义曲线已启动, 间隔 {Ms}ms, 回差 {H}°C, 保存ITSM={Saved}, 曲线ITSM={Curve}",
-            _intervalMs, _hysteresisC, _savedThermalMode, _itsmCurveMode);
+        _log.LogInformation("[FanCurve] 自定义曲线已启动, 间隔 {Ms}ms, 回差 {H}°C, 保存ITSM={Saved}, 曲线ITSM={Curve}, AutoStart={AutoStart}",
+            _intervalMs, _hysteresisC, _savedThermalMode, _itsmCurveMode, AutoStart);
     }
 
-    public void Stop()
+    public void Stop(bool persistAutoStart = false)
     {
+        if (persistAutoStart && AutoStart)
+        {
+            AutoStart = false;
+            SaveConfig();
+        }
         if (!_active) return;
         _active = false;
         _timer?.Dispose();
@@ -578,11 +589,12 @@ public sealed class FanCurveService : IDisposable
 
     // ── 配置管理 ──
 
-    public void SetPoints(List<FanCurvePoint> points, int? intervalMs = null, int? hysteresisC = null)
+    public void SetPoints(List<FanCurvePoint> points, int? intervalMs = null, int? hysteresisC = null, bool? autoStart = null)
     {
         Points = points.OrderBy(p => p.Temp).ToList();
         if (intervalMs.HasValue) _intervalMs = Math.Max(1000, intervalMs.Value);
         if (hysteresisC.HasValue) _hysteresisC = hysteresisC.Value;
+        if (autoStart.HasValue) AutoStart = autoStart.Value;
 
         // 如果正在运行，更新定时器间隔
         if (_active && intervalMs.HasValue)
@@ -590,6 +602,12 @@ public sealed class FanCurveService : IDisposable
             _timer?.Dispose();
             _timer = new System.Threading.Timer(Tick, null, 0, _intervalMs);
         }
+    }
+
+    public void SetAutoStart(bool enabled)
+    {
+        AutoStart = enabled;
+        SaveConfig();
     }
 
     // ── 持久化 ──
@@ -603,6 +621,7 @@ public sealed class FanCurveService : IDisposable
             Points = Points,
             IntervalMs = _intervalMs,
             HysteresisC = _hysteresisC,
+            AutoStart = AutoStart,
         };
         var json = JsonSerializer.Serialize(data, new JsonSerializerOptions
         {
@@ -626,11 +645,15 @@ public sealed class FanCurveService : IDisposable
                 PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
             };
             var data = JsonSerializer.Deserialize<FanCurveConfig>(json, opts);
-            if (data?.Points != null && data.Points.Count >= 2)
+            if (data != null)
             {
-                Points = data.Points.OrderBy(p => p.Temp).ToList();
-                _intervalMs = data.IntervalMs > 0 ? data.IntervalMs : 5000;
-                _hysteresisC = data.HysteresisC > 0 ? data.HysteresisC : 3;
+                AutoStart = data.AutoStart;
+                if (data.Points != null && data.Points.Count >= 2)
+                {
+                    Points = data.Points.OrderBy(p => p.Temp).ToList();
+                    _intervalMs = data.IntervalMs > 0 ? data.IntervalMs : 5000;
+                    _hysteresisC = data.HysteresisC > 0 ? data.HysteresisC : 3;
+                }
             }
         }
         catch (Exception ex)
@@ -649,4 +672,5 @@ public class FanCurveConfig
     public List<FanCurvePoint> Points { get; set; } = new();
     public int IntervalMs { get; set; } = 5000;
     public int HysteresisC { get; set; } = 3;
+    public bool AutoStart { get; set; }
 }
