@@ -45,7 +45,9 @@ jobs:
         run: dotnet build server/api/Douzhanzhe.API.csproj --nologo
 
       - name: 运行后端测试
-        run: dotnet test tests/Douzhanzhe.Api.Tests/Douzhanzhe.Api.Tests.csproj --nologo
+        run: |
+          dotnet test tests/Douzhanzhe.Api.Tests/Douzhanzhe.Api.Tests.csproj --nologo
+          dotnet test server/tests/Douzhanzhe.Tests.csproj --nologo
 
   build-and-release:
     name: 打包与发布

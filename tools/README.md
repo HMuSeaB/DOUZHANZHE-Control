@@ -81,6 +81,8 @@ node tools\probe-fan.js --no-switch         # 写入验证，跳过会重置调�
 | `tools/soak-monitor.ps1` | 长时间采样进程内存/句柄，配 MemoryViewer 用 |
 | `tools/start-test-api.ps1` | 单独起 API 做测试 |
 | `tools/install-pawnio.ps1` | 装 PawnIO 驱动 |
+| `tools/audit-backup-coverage.ps1` | 打包前核对新增配置文件是否已接入 `backupCategories` 或白名单（缺失则阻断构建） |
+| `tools/upstream-digest.ps1` | **上游雷达**：`git fetch origin` 并过滤 `sync-repos` 噪音提交，输出语义变更、新 Release 与潜在冲突文件清单 |
 
 ---
 

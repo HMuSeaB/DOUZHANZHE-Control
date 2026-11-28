@@ -1,0 +1,82 @@
+name: 上游更新追踪与自动同步 PR (Upstream Watch)
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-upstream:
+    name: 检测 KanzakiK/DOUZHANZHE-Control 更新并开同步 PR
+    if: github.repository == 'HMuSeaB/DOUZHANZHE-Control'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出 Fork 主力分支
+        uses: actions/checkout@v4
+        with:
+          ref: fix/memory-v2-integration
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 拉取上游并对比更新
+        id: check
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/KanzakiK/DOUZHANZHE-Control.git
+          git fetch upstream main --tags
+
+          git branch -f main upstream/main
+          git push origin main
+
+          BEHIND_COUNT=$(git rev-list --count HEAD..upstream/main)
+          echo "behind_count=$BEHIND_COUNT" >> "$GITHUB_OUTPUT"
+
+          if [ "$BEHIND_COUNT" -eq 0 ]; then
+            echo "当前分支已与 upstream/main 保持同步，无需创建 PR。"
+            exit 0
+          fi
+
+          git push origin upstream/main:refs/heads/sync/upstream-main --force
+
+          {
+            echo "## 上游更新概览"
+            echo ""
+            echo "- 上游仓库：\`KanzakiK/DOUZHANZHE-Control\` (\`main\`)"
+            echo "- 待合并提交数：**${BEHIND_COUNT}**"
+            echo ""
+            echo "### 真实语义提交（已自动过滤 sync-repos 构建提交）"
+            echo ""
+            git log --no-merges --format="- [\`%h\`](https://github.com/KanzakiK/DOUZHANZHE-Control/commit/%H) (%ad) %s" --date=short HEAD..upstream/main \
+              | grep -vE " (api|frontend|chore): 更新 .*(\(20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}\)|API|HAL|Shell|scripts|20[0-9]{2})" \
+              | head -n 40 || true
+            echo ""
+            echo "### 潜在文件重叠预警（与我方独有改动交集）"
+            echo ""
+            MB=$(git merge-base HEAD upstream/main)
+            comm -12 \
+              <(git diff --name-only "$MB..HEAD" | sort) \
+              <(git diff --name-only "HEAD..upstream/main" | sort) \
+              | sed 's/^/- ⚠️ `/' | sed 's/$/`/' || true
+          } > /tmp/upstream_pr_body.md
+
+      - name: 创建或更新同步 PR
+        if: steps.check.outputs.behind_count != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          TITLE="chore(upstream): 同步上游 KanzakiK/DOUZHANZHE-Control 最新更新"
+          EXISTING_PR=$(gh pr list --repo "${{ github.repository }}" --base fix/memory-v2-integration --head sync/upstream-main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --repo "${{ github.repository }}" --title "$TITLE" --body-file /tmp/upstream_pr_body.md
+          else
+            gh pr create --repo "${{ github.repository }}" --base fix/memory-v2-integration --head sync/upstream-main --title "$TITLE" --body-file /tmp/upstream_pr_body.md
+          fi
