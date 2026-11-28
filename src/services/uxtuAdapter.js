@@ -227,21 +227,23 @@ export async function fetchFanCurveStatus() {
   return res.json();
 }
 
-export async function saveFanCurve(points, intervalMs, hysteresisC) {
+export async function saveFanCurve(points, intervalMs, hysteresisC, autoStart) {
+  const payload = { points, intervalMs, hysteresisC };
+  if (typeof autoStart === "boolean") payload.autoStart = autoStart;
   const res = await fetch("/api/fan-curve/save", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ points, intervalMs, hysteresisC }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) throw new Error("Fan curve save returned " + res.status);
   return res.json();
 }
 
-export async function startFanCurve(intervalMs, hysteresisC) {
+export async function startFanCurve(intervalMs, hysteresisC, persistAutoStart = true) {
   const res = await fetch("/api/fan-curve/start", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ intervalMs, hysteresisC }),
+    body: JSON.stringify({ intervalMs, hysteresisC, persistAutoStart }),
   });
   if (!res.ok) throw new Error("Fan curve start returned " + res.status);
   return res.json();
@@ -250,6 +252,16 @@ export async function startFanCurve(intervalMs, hysteresisC) {
 export async function stopFanCurve() {
   const res = await fetch("/api/fan-curve/stop", { method: "POST" });
   if (!res.ok) throw new Error("Fan curve stop returned " + res.status);
+  return res.json();
+}
+
+export async function setFanCurveAutoStart(enabled) {
+  const res = await fetch("/api/fan-curve/auto-start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: Boolean(enabled) }),
+  });
+  if (!res.ok) throw new Error("Fan curve auto-start returned " + res.status);
   return res.json();
 }
 

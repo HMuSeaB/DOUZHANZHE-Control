@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { fetchFanCurveStatus, saveFanCurve, startFanCurve, stopFanCurve, fetchRouteInfo, reapplyOverrides } from "../../services/uxtuAdapter";
+import { fetchFanCurveStatus, saveFanCurve, startFanCurve, stopFanCurve, setFanCurveAutoStart, fetchRouteInfo, reapplyOverrides } from "../../services/uxtuAdapter";
 
 const VB_W = 560, VB_H = 300, PL = 50, PR = 20, PT = 30, PB = 36;
 const CW = VB_W - PL - PR, CH = VB_H - PT - PB;
@@ -82,6 +82,7 @@ const X_TP = X_TICKS.map(tX);
 export default function FanCurvePanel({ mode, overrides, onCurveActiveChange }) {
   const [points, setPoints] = useState(DEFAULT_POINTS);
   const [curveActive, setCurveActive] = useState(false);
+  const [autoStart, setAutoStart] = useState(false);
   const [activeFan, setActiveFan] = useState("big");
   const [routeInfo, setRouteInfo] = useState(null);
   const [readout, setReadout] = useState("拖动控制点调参");
@@ -99,6 +100,7 @@ export default function FanCurvePanel({ mode, overrides, onCurveActiveChange }) 
     fetchFanCurveStatus().then((s) => {
       if (s.ok) {
         setCurveActive(s.active);
+        setAutoStart(Boolean(s.autoStart));
         if (onCurveActiveChange) onCurveActiveChange(s.active);
         if (s.points?.length >= 2) {
           let loaded = s.points.map((p) => ({ temp: p.temp, largeRpm: p.largeRpm, smallRpm: p.smallRpm }));
@@ -153,13 +155,14 @@ export default function FanCurvePanel({ mode, overrides, onCurveActiveChange }) 
   const handleMouseUp = useCallback(() => { dragRef.current = null; }, []);
 
   const handleApply = useCallback(async () => {
-    const res = await saveFanCurve(points, intervalMs, hysteresisC);
+    const res = await saveFanCurve(points, intervalMs, hysteresisC, true);
     if (res?.ok) {
-      const started = await startFanCurve(intervalMs, hysteresisC);
+      const started = await startFanCurve(intervalMs, hysteresisC, true);
       if (started?.ok) {
         setCurveActive(true);
+        setAutoStart(Boolean(started.autoStart ?? true));
         if (onCurveActiveChange) onCurveActiveChange(true);
-        setReadout("曲线已保存并启动");
+        setReadout("曲线已保存并启动（已开启随软件自动启用）");
         refreshRoute();
       }
     }
@@ -169,12 +172,27 @@ export default function FanCurvePanel({ mode, overrides, onCurveActiveChange }) 
     const res = await stopFanCurve();
     if (res?.ok) {
       setCurveActive(false);
+      setAutoStart(Boolean(res.autoStart ?? false));
       if (onCurveActiveChange) onCurveActiveChange(false);
       // 停止曲线后仅重发当前模式的用户自定义参数，避免误清空全部 overrides
       try { if (mode) await reapplyOverrides(mode, overrides); } catch { /* 重发失败由适配层记录 */ }
       refreshRoute();
     }
   }, [mode, overrides, onCurveActiveChange, refreshRoute]);
+
+  const handleToggleAutoStart = useCallback(async (e) => {
+    const next = Boolean(e.target.checked);
+    setAutoStart(next);
+    try {
+      const res = await setFanCurveAutoStart(next);
+      if (res?.ok) {
+        setAutoStart(Boolean(res.autoStart));
+        setReadout(next ? "已开启：下次启动控制台将自动运行风扇曲线" : "已关闭开机自动启用风扇曲线");
+      }
+    } catch {
+      setReadout("保存自启设置失败");
+    }
+  }, []);
 
   const handleVsInput = useCallback((idx, key, val) => {
     const [rMin, rMax] = key === "largeRpm" ? [1900, 4400] : [1700, 8200];
@@ -332,12 +350,17 @@ export default function FanCurvePanel({ mode, overrides, onCurveActiveChange }) 
               {HYSTERESIS_OPTIONS.map((v) => <option key={v} value={v}>{v}°C</option>)}
             </select>
           </label>
+          <label className="cp-field" style={{ cursor: "pointer" }}>
+            <span>随软件启动</span>
+            <input type="checkbox" checked={autoStart} onChange={handleToggleAutoStart} />
+          </label>
         </div>
 
         <div className="curve-readout">{readout}</div>
 
         <div className="curve-status">
           状态：<b>{curveActive ? "运行中" : "未运行"}</b><br />
+          随软自启：<b>{autoStart ? "已开启" : "未开启"}</b><br />
           路由 ITSM：<b>{routeInfo?.routedMode ?? "—"}</b><br />
           EC 实际：<b>{routeInfo?.currentItsm ?? "—"}</b><br />
           热点温度：<b>{routeInfo?.hotspot ?? 0}°C</b><br />
