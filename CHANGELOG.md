@@ -5,6 +5,21 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本语义遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)。
 
+## [2.1.5] — 2026-11-28
+
+本次更新聚焦日常轻载温控与电源调度根因修复，解决均衡模式下核心长期禁止休止导致的轻载高温，并支持自定义风扇曲线开机/随软自动启用。
+
+### 🚀 特性与修复
+
+- **🌀 自定义风扇曲线随软件自动启用 (`autoStart`)**:
+  - `FanCurveConfig`（`fan-curve.json`）新增 `autoStart` 持久化标志；点击【应用并启动】或切换「随软件启动」开关自动记忆状态，软件重启后自动拉起温控曲线，正常退出不会清空该配置，仅手动点击【停止】时取消；
+  - 新增 `POST /api/fan-curve/auto-start` 接口，`/api/fan-curve/status` 同步返回 `autoStart`。
+- **❄️ 修复均衡模式下 `CPMINCORES` 误锁 100% 核心不休止的高温隐患**:
+  - 修正 `CpuPowerController` 中将 `CPMINCORES`（`0cc5b647-...`）当作 `SET_PROC_MAX_STATE` 使用的问题，正名分离真正的 `PROCTHROTTLEMAX`（`bc5038f7-...`）与 `SET_CORE_PARK_MIN`；
+  - 在 `turboEnabled = true`（如均衡模式 `cfg-office`）恢复动态调频时允许性能核休止（`5%`），不再在每 60 秒 `ParameterGuard` 守护周期把全核焊死在 100% 唤醒状态，显著降低轻载待机与日常办公温度；锁频模式（`turboEnabled = false`）仍保持满核唤醒。
+- **⚡ 新增 `PERFEPP` 处理器能源性能首选项控制**:
+  - 支持 `GET /api/cpu/status` 回读 `eppPercent`、`POST /api/cpu/epp` 持久化调节（默认 `null`，不覆盖用户手动 `powercfg` 调优）。
+
 ## [2.1.4] — 2026-10-11
 
 本次更新针对桌面硬件悬浮挂件 (Mini Overlay) 进行彻底排版与视觉重构，彻底解决字符挤压重叠与乱码方块问题，并新增多档显示尺寸自由切换。
